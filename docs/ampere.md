@@ -6,6 +6,84 @@ Ampere uses the existing quantized MMVQ/MMQ and per-stage recurrence paths.
 TMA, thread-block cluster and native block-scaled FP4 specializations require
 newer hardware and must not be dispatched by the Ampere build.
 
+## Dual-GPU expert tier on Ampere
+
+Two RTX 3090s both take work: the second one holds an expert tier, not an idle card. Upstream used to gate that on
+`platform::gpu_peer_access()`, which is hard false on Windows, so `choose_roles()` returned main + idle and half the box
+sat out. The gate was wider than the feature needs.
+
+What the tier actually needs, per the code it runs in:
+
+- `PeerExperts::run` stages every exchange through a pinned host buffer, one `cudaMemcpyAsync` out and one back
+  (`src/core/peer_experts.cpp`). No GPU-to-GPU access.
+- `PeerExperts::copy_to` is the one device-to-device path, `cudaMemcpyPeerAsync` (`src/core/peer_experts.cpp:419`), and
+  only `--peer-exclusive` reaches it.
+
+So the tier runs on Windows/WDDM, where a process gets no peer access between GeForce cards, and only `--peer-exclusive`
+is out of reach.
+
+The patch, three files:
+
+- `include/basalt/platform/system.hpp:40` declares `bool gpu_expert_tier()`.
+- `src/platform/system.cpp:96` (Windows) and `:155` (Linux) define it: true, `BASALT_NO_EXPERT_TIER=1` returns the old
+  per-platform answer for an A/B.
+- `src/program/cli/gpu.cpp:46` feeds it to `RoleInputs::peer_access`; `choose_roles()` (`src/program/gpu_select.cpp:226`)
+  then marks every card after the main one an expert tier.
+
+Build on this box:
+
+```bat
+cmake -S . -B build-ampere -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
+cmake --build build-ampere -j 12
+```
+
+379 targets, exit 0, `bin\basalt.exe`, `basalt-bench.exe`, `basalt-probe.exe`, `basalt-vision.exe`. CUDA 13.4, MSVC
+19.44, Windows 11, 2x RTX 3090 24 GB.
+
+Run (the engine directly, so its own log is visible):
+
+```bat
+set PATH=F:\Strata-kit\nvidia\cu13\bin\x86_64;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4\bin;%PATH%
+bin\basalt.exe --serve --model F:\Basalt\models\Qwen3.8-FN-IQ4_XS.basalt --gpu 0,1 --peer-exclusive ^
+  --resident-experts --resident-budget-gib 16 --max-context 8192 --kv int8 --expert-cache auto ^
+  --ram-guard-gib 2 --peer-reserve-mib 1200 --prefill auto --spec 8
+```
+
+Measured, this build, this box:
+
+```text
+basalt: gpus: RTX 3090 (nvidia-smi 0) main, RTX 3090 (nvidia-smi 1) expert tier
+basalt generate: peer GPU 1: 8622 experts, 21.38 GiB (filled in 66.4 s); with the primary's 7057 that is 15679 of 24576 on the GPUs
+basalt generate: prompt split: off (the tier's experts have no RAM copy (--peer-exclusive))
+basalt generate: experts live in VRAM 17.5 GiB (29%), peer GPU 21.4 GiB (35%), RAM 16.0 GiB (26%), file (SSD) 6.1 GiB (10%); 60.9 GiB in all
+```
+
+`nvidia-smi --query-gpu=index,memory.used` while that engine was resident: `0, 23090 MiB` and `1, 22820 MiB`.
+
+The A/B, same command with `BASALT_NO_EXPERT_TIER=1`:
+
+```text
+basalt: gpus: RTX 3090 (nvidia-smi 0) main, RTX 3090 (nvidia-smi 1) idle
+basalt: warning: no GPU-to-GPU access; cards after the main idle
+```
+
+### Model file version
+
+The pack on this box, `F:\Basalt\models\Qwen3.8-FN-IQ4_XS.basalt`, is model-file version 1 (`BASALTMF` header,
+`version 1`, 18 sections). This tree reads version 1 (`kModelVersion = 1`,
+`include/basalt/core/model_format.hpp:37`) and loaded it: 60.9 GiB placed across two cards and 16 GiB of RAM. The
+version-2 check (a v2 pack loads instead of `model file version 2, this build reads 1`) cannot be shown here: no v2
+pack exists on the box. Upstream main reads version 2.
+
+### Residual risk
+
+- `--peer-exclusive` still needs `cudaMemcpyPeerAsync` on the `copy_to` path. Filling the tier copies from host, so the
+  measured start is clean, but a swap or a prompt-split copy that reaches `copy_to` on Windows has no peer access behind
+  it. Keep prompt split off, and watch for `peer experts:` errors.
+- The 3090 pair has no NVLink, so expert bytes cross PCIe. The run above holds 21.4 GiB of experts on the peer and reads
+  6.1 GiB from SSD at generation time. That is what the patch buys into, not a speed promise.
+- `BASALT_NO_EXPERT_TIER` is an A/B knob, not a supported setting.
+
 ## Windows build
 
 Use an x64 Visual Studio 2022 Developer command prompt with CUDA 13 and Ninja:
