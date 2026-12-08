@@ -29,8 +29,21 @@ cmake -S . -B build-ampere -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCH
 cmake --build build-ampere -j 12
 ```
 
-`-DBASALT_MODELS` is required upstream; `qwen4exp` is the Qwen3.8-Flash-Next architecture. Nothing else in the tree
-needs a change for the configure step to accept 8.6.
+`-DBASALT_MODELS` is required upstream; `qwen4exp` is the Qwen3.8-Flash-Next architecture. The configure step passes with
+8.6 (`-- basalt: CUDA arch 86`), so this branch's gate is what it says it is.
+
+The build stops at 58 of 444 targets. Three kernel sources fail, 22 error lines:
+
+- `src/kernels/cuda/dense_ops.cu:402`: `error: __cluster_dims__ is not supported for this GPU architecture`.
+- `src/kernels/cuda/dense_ops.cu:490`: `cooperative_groups` has no `cluster_group` and no `this_cluster`.
+- `src/kernels/cuda/gdn_window.cu`: 19 errors from line 850 (`rec_kernel`, `rec_seg_kernel`, `rec_tree32_kernel`,
+  `gates_kernel` are undefined): the kernels are inside a Blackwell-only guard, the launch sites are not.
+
+No 12.0 build of this branch was run for this page, so its Blackwell path is untested here; the branch exists as the current tree plus the fork's material, not as a verified Blackwell build.
+
+Ninja stops at the first failing batch, so 58 is where it stopped and three is a floor on the number of sources that
+would need the port, not a total. The fork's own port touched 39 files and 627 lines; the tree has moved thousands of
+commits since then.
 
 ## Dual-GPU expert tier on Ampere
 
