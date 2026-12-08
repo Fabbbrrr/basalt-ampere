@@ -107,6 +107,11 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         int tried = 0;
         const int pairs = basalt::core::enable_peer_access((int) gc.cards.size(), tried);
         if (tried > 0) basalt::log::info("basalt", "peer access: %d of %d ordered pairs enabled", pairs, tried);
+        // the expert tier stages its exchanges through pinned host memory, so a peer mode runs without peer access;
+        // say so once, so a platform that enables no pair does not read as a fault (docs/ampere.md)
+        if (pairs == 0 && choice.mode == bp::GpuMode::Peer && basalt::platform::gpu_expert_tier())
+            basalt::log::info("basalt", "peer access: none enabled; the expert tier stages through host memory and "
+                                           "runs without it (--peer-exclusive does not)");
     }
     // Pre-allocate the 64-byte mapped wait-abort word on each chosen card before model loading claims VRAM/pinned RAM.
     // An opted-in model sets its stack limit before the load measures VRAM.

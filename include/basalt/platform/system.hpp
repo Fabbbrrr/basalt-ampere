@@ -37,6 +37,13 @@ bool keep_full_speed();
 /// the end succeeds and the work using it stalls, instead of failing the allocation.
 bool gpu_memory_pages();
 
+/// Whether a second GPU may hold an expert tier. The tier stages every exchange of the run through pinned host memory
+/// (PeerExperts::run: input rows out, results back, one cudaMemcpyAsync each way), so it does not need GPU-to-GPU
+/// access; only `--peer-exclusive` copies device to device (PeerExperts::copy_to). Windows/WDDM gives a process no
+/// peer access between GeForce cards, which is why the tier is not gated on it here. `BASALT_NO_EXPERT_TIER=1`
+/// restores the old answer, for an A/B or a host that cannot stage.
+bool gpu_expert_tier();
+
 /// Puts the three standard streams in binary mode where the C runtime defaults them to text, which would turn each
 /// "\n" the serve protocol writes into "\r\n" and fold a "\r\n" in a request to "\n". For a process whose standard
 /// streams are pipes carrying bytes; a console wants its text mode. Nothing to do where text and binary are the same.

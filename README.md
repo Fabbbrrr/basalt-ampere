@@ -7,6 +7,8 @@ on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integra
 
 <p align="center"><img src="docs/img/frontend.gif" alt="The Basalt web UI while a reply streams" width="720"></p>
 
+**This is the Ampere fork** ([penchopenchov/basalt-ampere](https://github.com/penchopenchov/basalt-ampere), this branch on [Fabbbrrr/basalt-ampere](https://github.com/Fabbbrrr/basalt-ampere)). It carries the upstream tree at the time of the branch plus the Ampere material: RTX 3090 / sm_86 build notes, the fork's measurements, and the dual-GPU expert-tier patch. The kernels here are upstream's Blackwell kernels; the sm_86 kernel port is not in this branch yet, and [docs/ampere.md](docs/ampere.md) says exactly what builds and what does not.
+
 **Help wanted:** spare Blackwell compute for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).
 
 Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakYWw9G6).
@@ -19,7 +21,7 @@ Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakY
 
 ## Requirements
 
-- Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Blackwell GPU (compute capability 12.0) ([platforms](docs/platforms.md)).
+- Upstream: Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Blackwell GPU (compute capability 12.0) ([platforms](docs/platforms.md)). This fork adds RTX 3090 / Ampere (8.6) as its target, with the kernel port still pending ([Ampere setup](docs/ampere.md)).
 - Or a DGX Spark or another GB10 machine: Linux Arm64 with its integrated Blackwell GPU (12.1) ([Arm64](docs/arm64.md)).
 - Or an RTX Spark laptop: Windows on Arm with the N1X's integrated Blackwell GPU (12.1) and CUDA 13.4+ ([Arm64](docs/arm64.md#windows-on-arm)).
 - CUDA 13.

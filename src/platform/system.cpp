@@ -172,6 +172,10 @@ bool keep_full_speed() {
 }
 
 bool gpu_memory_pages() { return true; }
+bool gpu_expert_tier() {
+    const char* off = std::getenv("BASALT_NO_EXPERT_TIER");   // the old answer, for an A/B or a host that cannot stage
+    return !(off != nullptr && off[0] == '1');
+}
 
 bool stderr_is_terminal() {
     if (!_isatty(_fileno(stderr))) return false;
@@ -240,6 +244,10 @@ bool keep_full_speed() { return true; }   // the scheduler does not slow a proce
 
 // WSL2 reaches the GPU through the Windows driver, which pages
 bool gpu_memory_pages() { return host_os_name() == "WSL2"; }
+bool gpu_expert_tier() {
+    const char* off = std::getenv("BASALT_NO_EXPERT_TIER");   // the old answer, for an A/B or a host that cannot stage
+    return !(off != nullptr && off[0] == '1');
+}
 
 bool stderr_is_terminal() { return isatty(STDERR_FILENO) != 0; }
 

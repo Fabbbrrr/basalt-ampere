@@ -24,13 +24,20 @@ endif()
 set(BASALT_CUDA_CC "")
 foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
   string(REGEX REPLACE "[-a].*$" "" _base "${_a}")     # 120-real / 121a are still 120 / 121
-  if(NOT _base MATCHES "^(120|121)$" OR (BASALT_CUDA_CC AND NOT _base STREQUAL BASALT_CUDA_CC))
-    message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': basalt builds for one compute capability, 12.0 or 12.1 (peer-arch kernels are compiled separately)")
+  # 86 is the Ampere fork's addition (docs/ampere.md): accepted here so an sm_86 build can be attempted; the
+  # kernels in this tree still need the Ampere port before it compiles - the gate alone does not make one.
+  if(NOT _base MATCHES "^(86|120|121)$" OR (BASALT_CUDA_CC AND NOT _base STREQUAL BASALT_CUDA_CC))
+    message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': basalt builds for one compute capability, 8.6 (Ampere fork), 12.0 or 12.1 (peer-arch kernels are compiled separately)")
   endif()
   set(BASALT_CUDA_CC ${_base})
 endforeach()
-# the architecture of the targets that use the FP4 / block-scaled tensor-core instructions
-set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}a-real")
+# the architecture of the targets that use the FP4 / block-scaled tensor-core instructions; an 86 build has none of
+# them, so it asks for plain sm_86 code instead of the "a" variant only Blackwell has
+if(BASALT_CUDA_CC MATCHES "^(120|121)$")
+  set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}a-real")
+else()
+  set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}-real")
+endif()
 add_compile_definitions(BASALT_CUDA_CC=${BASALT_CUDA_CC})
 # CMake's finder looks in lib/x64 on Windows (3.31), and CUDA's windows-arm64 packages lay their import libraries in
 # lib/arm64 beside it, so name the directory when the toolkit has one. A caller that named it is left alone.
