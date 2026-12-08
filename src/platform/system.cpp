@@ -94,6 +94,11 @@ bool keep_full_speed() {
 
 bool gpu_peer_access() { return false; }
 
+bool gpu_expert_tier() {
+    const char* off = std::getenv("BASALT_NO_EXPERT_TIER");   // the old answer, for an A/B or a host that cannot stage
+    return !(off != nullptr && off[0] == '1');
+}
+
 bool stderr_is_terminal() {
     if (!_isatty(_fileno(stderr))) return false;
     const HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
@@ -147,6 +152,11 @@ void prefer_oom_victim() {
 bool keep_full_speed() { return true; }   // the scheduler does not slow a process for its window's state
 
 bool gpu_peer_access() { return true; }
+
+bool gpu_expert_tier() {
+    const char* off = std::getenv("BASALT_NO_EXPERT_TIER");
+    return !(off != nullptr && off[0] == '1');
+}
 
 bool stderr_is_terminal() { return isatty(STDERR_FILENO) != 0; }
 

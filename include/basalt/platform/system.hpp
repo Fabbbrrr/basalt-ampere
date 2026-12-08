@@ -33,9 +33,16 @@ void prefer_oom_victim();
 /// such knob.
 bool keep_full_speed();
 
-/// Whether a process is given direct GPU-to-GPU access between its devices, which a second GPU holding an expert tier
-/// needs. False where the platform withholds it.
+/// Whether a process is given direct GPU-to-GPU access between its devices. False where the platform withholds it
+/// (Windows/WDDM gives a process none between GeForce cards), which rules out the direct peer copies of
+/// `--peer-exclusive` and nothing else.
 bool gpu_peer_access();
+
+/// Whether a second GPU can hold an expert tier. The tier stages every exchange of the run through pinned host
+/// memory (PeerExperts::run: input rows out, results back, one cudaMemcpyAsync each way), so it needs no GPU-to-GPU
+/// access; only the `--peer-exclusive` promotion path copies device to device (PeerExperts::copy_to).
+/// `BASALT_NO_EXPERT_TIER=1` restores the old per-platform answer.
+bool gpu_expert_tier();
 
 /// Puts the three standard streams in binary mode where the C runtime defaults them to text, which would turn each
 /// "\n" the serve protocol writes into "\r\n" and fold a "\r\n" in a request to "\n". For a process whose standard
