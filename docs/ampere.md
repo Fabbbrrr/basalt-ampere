@@ -41,6 +41,11 @@ The build stops at 58 of 444 targets. Three kernel sources fail, 22 error lines:
 
 No 12.0 build of this branch was run for this page, so its Blackwell path is untested here; the branch exists as the current tree plus the fork's material, not as a verified Blackwell build.
 
+The two host files this branch's patch touches compile clean: `cl /Zs` on `src/platform/system.cpp` and
+`src/program/cli/gpu.cpp` both exit 0 against this build tree, so the branch's own code is not what stops the build.
+
+
+
 Ninja stops at the first failing batch, so 58 is where it stopped and three is a floor on the number of sources that
 would need the port, not a total. The fork's own port touched 39 files and 627 lines; the tree has moved thousands of
 commits since then.
