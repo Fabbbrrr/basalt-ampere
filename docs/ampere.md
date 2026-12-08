@@ -1,6 +1,5 @@
 # Ampere setup
 
-
 This is the branch to use on two RTX 3090s today: the fork's own tree with the dual-GPU expert-tier patch, built and measured on this box. `ampere-v2` in the same fork carries the same material on the latest upstream tree, where the sm_86 kernel port is still outstanding.
 This fork defaults to CUDA compute capability 8.6 for RTX 3090. The upstream
 Blackwell build can still be requested with `-DCMAKE_CUDA_ARCHITECTURES=120`.
