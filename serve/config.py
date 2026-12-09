@@ -692,6 +692,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--api-key-file", default="", metavar="FILE",
                     help="read that key from the first line of FILE, which keeps it out of the process list; command "
                          "line only")
+    ap.add_argument("--lan-only", action="store_true",
+                    help="serve this PC's local network without an API key: a loopback --host is widened to every "
+                         "interface and the unauthenticated-network warning becomes an explicit LAN-only line. For a "
+                         "trusted LAN; cannot be combined with --api-key. Command line only")
     ap.add_argument("--allowed-host", action="append", default=[], metavar="NAME",
                     help="also answer to this Host name (repeatable; \"*\" turns the check off)")
     ap.add_argument("--cors-origin", action="append", default=[], metavar="ORIGIN",

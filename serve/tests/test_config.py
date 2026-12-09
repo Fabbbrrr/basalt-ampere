@@ -41,7 +41,7 @@ from serve.config import (  # noqa: E402
     video_tokens,
 )
 from serve.engine.flags import flag_value  # noqa: E402
-from serve.security import exposed_without_key  # noqa: E402
+from serve.security import bind_host, exposed_without_key  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TMP = tempfile.TemporaryDirectory()
@@ -658,6 +658,12 @@ class ApiKey(unittest.TestCase):
     def test_exposed_without_key(self):
         self.assertTrue(exposed_without_key("0.0.0.0", ""))
         self.assertFalse(exposed_without_key("0.0.0.0", "k"))
+
+    def test_lan_only_widens_a_loopback_host(self):
+        self.assertEqual(bind_host("127.0.0.1", True), "0.0.0.0")
+        self.assertEqual(bind_host("localhost", True), "0.0.0.0")
+        self.assertEqual(bind_host("127.0.0.1", False), "127.0.0.1")
+        self.assertEqual(bind_host("10.0.0.5", True), "10.0.0.5")
         self.assertFalse(exposed_without_key("127.0.0.1", ""))
 
 

@@ -23,6 +23,14 @@ def exposed_without_key(host: str, api_key: str) -> bool:
     return host not in LOOPBACK_NAMES and not api_key
 
 
+def bind_host(host: str, lan_only: bool) -> str:
+    """The address to bind. --lan-only serves the local network on purpose, so a loopback host becomes every
+    interface; it changes nothing else (a host given explicitly is kept)."""
+    if lan_only and host in LOOPBACK_NAMES:
+        return "0.0.0.0"
+    return host
+
+
 def api_key_of(value) -> str:
     """The key as a client can send it. An HTTP header loses the spaces and line ends around its value, so a key kept
     with them would match no request. A value that is only such characters raises ValueError: it never means "no key"."""

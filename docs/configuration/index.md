@@ -58,7 +58,8 @@ Command line `--name`; the Where column says which config block takes it.
 | --- | --- | --- | --- | --- |
 | `model` | model entry | path | required | The `.basalt` file: weights, tokenizer, chat template, drafter, vision projector and default sampling. |
 | `alias` | model entry | string | name in the file | The model name the API reports. |
-| `host` | server | address | `127.0.0.1` | Listen address. `0.0.0.0` serves the network; never without `api-key`. |
+| `host` | server | address | `127.0.0.1` | Listen address. `0.0.0.0` serves the network; without `api-key` that is warned about unless `--lan-only` is given. |
+| `lan-only` | server | switch, command line only | off | Serve the local network without an API key: a loopback `host` is widened to every interface and the unauthenticated-network warning becomes an explicit LAN-only line. For a trusted LAN. Cannot be combined with `api-key`/`api-key-file`. |
 | `port` | server | integer | `8080` | TCP port. |
 | `api-key` | command line | string | none | Require this key on `/v1/*` (`Authorization: Bearer` or `x-api-key`). Command line only. |
 | `api-key-file` | command line | path | none | Read that key from the first line of this file, which keeps it out of the process list. Not with `api-key`. Command line only. |

@@ -47,7 +47,7 @@ from serve.engine.vision import (EngineVision, Vision, check_gpu, child_env, eng
 from serve.models import dialect_for  # noqa: E402
 from serve.handler import Server, serve  # noqa: E402
 from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file, api_key_of,  # noqa: E402
-                            exposed_without_key, lan_addresses, origins_of)
+                            bind_host, exposed_without_key, lan_addresses, origins_of)
 from serve.router import Router  # noqa: E402
 from serve.startup import Registry, Shared  # noqa: E402
 from serve.service import Service, meminfo_mib  # noqa: E402
@@ -592,8 +592,12 @@ def main() -> int:
         shared.allowed_hosts = allowed_hosts_of(a.allowed_host)
     except (ValueError, SystemExit) as e:
         fail(str(e).removeprefix("[server] error: "))
+    # --lan-only: serve the local network on purpose, without a key
+    host = bind_host(a.host, getattr(a, "lan_only", False))
+    if getattr(a, "lan_only", False) and shared.api_key:
+        fail("--lan-only and --api-key cannot be used together: drop the key, or drop --lan-only")
     try:                                                # fail fast if the port is taken
-        Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
+        Server((host, a.port), BaseHTTPRequestHandler).server_close()
     except OSError:
         fail(f"port {a.port} is in use (--port N)")
     if shared.allowed_hosts:
@@ -612,19 +616,21 @@ def main() -> int:
                           int(flag_value(cli_engine, "--max-context") or flag_value(file_engine, "--max-context") or 0))
                          for m, _, file_engine, cli_engine in settings])
     router = Router([], shared=shared, registry=registry)
-    httpd = serve(router, host=a.host, port=a.port)
-    here = url_host(a.host)
+    httpd = serve(router, host=host, port=a.port)
+    here = url_host(host)
     # the one place the addresses and the APIs are printed: the server listens before the models are checked
     print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats http://{here}:{a.port}/"
                  + (" api-key=on" if shared.api_key else "")), flush=True)
-    if a.host not in LOOPBACK_NAMES:
+    if host not in LOOPBACK_NAMES:
         # reachable from other devices: print the addresses
         ips = lan_addresses()
         for ip in ips:
             print(tagged("network", f"http://{url_host(ip)}:{a.port}/v1"), flush=True)
         if not ips:
             print(tagged("network", f"port={a.port}"), flush=True)
-        if exposed_without_key(a.host, shared.api_key):
+        if getattr(a, "lan_only", False):
+            print(tagged("lan", "no API key: LAN-only mode, every address above, trusted network"), flush=True)
+        elif exposed_without_key(host, shared.api_key):
             print(tagged("warning", "no api key, open to the network (--api-key KEY)"), flush=True)
 
     def announcer(s: Service, m):
