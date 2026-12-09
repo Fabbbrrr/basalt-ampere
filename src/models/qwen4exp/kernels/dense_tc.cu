@@ -63,7 +63,7 @@ __host__ __device__ constexpr int one_row_stride(int row_bytes) {
 __device__ __align__(4) int8_t dtc_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
                                                 1,    13,   25,  38,  53,  69,  89,  113};
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void mma_k32(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                         uint32_t b1) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
@@ -375,7 +375,7 @@ __device__ __forceinline__ float dtc_out(float v, const uint8_t* w, int n_out, s
     else return v;
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 // block blk of nblk; smem: smem_bytes<TYPE, S, MT, KS>() bytes, 128-byte aligned: the ring, the warp sums and, for
 // IQ3_S, the codebook
 template<int TYPE, int S, int MT, int KS>
@@ -487,7 +487,7 @@ template<int TYPE, int S, int MT, int KS>
 __global__ void __launch_bounds__(MT * KS * 128) dense_tc_kernel(const uint8_t* __restrict__ w,
                                                                  const uint8_t* __restrict__ x, float* __restrict__ y,
                                                                  int n_in, int n_out, int ncols) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(128) uint8_t smem[];
     dense_tc_block<TYPE, S, MT, KS>((int) blockIdx.x, (int) gridDim.x, smem, w, x, y, n_in, n_out, ncols);
 #elif defined(__CUDA_ARCH__)
@@ -1348,6 +1348,9 @@ int sm_count() {
 }
 
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
+// sm_80: the cp.async + mma.sync block path; sm_90: the TMA / bulk-copy / cluster family (see the note below).
+constexpr bool kDenseTcOn = BASALT_CUDA_CC >= 800;
+constexpr bool kTmaOn = BASALT_CUDA_CC >= 900;
 // The dynamic shared-memory opt-in of a launch family is applied once per device (a layer split launches these from
 // several threads, one per card). A failed opt-in is fatal: the launch would otherwise fail later as invalid.
 static int opt_in_device(const char* who) {
@@ -1444,8 +1447,10 @@ void launch_one(const void* w, const void* x, float* y, int n_in, int n_out, int
 // leave SMs idle, two warp groups per tile taking alternate 512-value halves of 1024.
 template<int TYPE>
 DenseTcLayout layout_of(const void* w, int n_in, int n_out) {
-    if (one_ok<TYPE>(w, n_in, n_out)) return DenseTcLayout::one;
-    if (((uintptr_t) w & 15) == 0 && 2 * 16 * (n_in / 256) * Fmt<TYPE>::SB <= 90 * 1024) return DenseTcLayout::tile;
+    if (kTmaOn) {   // one and tile launch TMA kernels (sm_90 only)
+        if (one_ok<TYPE>(w, n_in, n_out)) return DenseTcLayout::one;
+        if (((uintptr_t) w & 15) == 0 && 2 * 16 * (n_in / 256) * Fmt<TYPE>::SB <= 90 * 1024) return DenseTcLayout::tile;
+    }
     return n_in % 1024 == 0 && (n_out + 15) / 16 < sm_count() ? DenseTcLayout::split2 : DenseTcLayout::split1;
 }
 
@@ -1453,6 +1458,11 @@ template<int TYPE>
 void launch(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     static_assert(tile_smem_bytes<TYPE>(90 * 1024 / 32) <= 99 * 1024, "two tiles (and the codebook) fit the opt-in");
     const DenseTcLayout l = layout_of<TYPE>(w, n_in, n_out);
+    if ((l == DenseTcLayout::split1 || l == DenseTcLayout::split2) &&
+        (smem_bytes<TYPE, 3, 1, 1>() > 99 * 1024 || smem_bytes<TYPE, 3, 1, 2>() > 99 * 1024)) {
+        basalt::log::error("basalt", "dense_tc: the cp.async block path needs more than sm_86's 99 KB shared memory");
+        std::exit(1);
+    }
     if (l == DenseTcLayout::one) launch_one<TYPE, 24>(w, x, y, n_in, n_out, ncols, s);
     else if (l == DenseTcLayout::tile) launch_tile<TYPE>(w, x, y, n_in, n_out, ncols, s);
     else if (l == DenseTcLayout::split2) launch_s<TYPE, 3, 1, 2>(w, x, y, n_in, n_out, ncols, s);
@@ -1522,11 +1532,13 @@ void launch_wide_one(const void* w, const void* x, float* y, int n_in, int n_out
 }  // namespace
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 
-// The dense TC kernels need the sm_90 tensor-core and bulk-copy instructions: below sm_90 their launch stubs are
-// compiled to __trap() (see dense_tc_kernel, dense_tc_pair_kernel, ...).  Every predicate here must answer no below
-// sm_90, or a caller selects a kernel that only traps on the card (CUDA reports it as an unspecified launch failure);
-// all callers have a plain-projection fallback (dense_proj, native_mmvq).
-constexpr bool kDenseTcOn = BASALT_CUDA_CC >= 900;
+// The dense TC path is two families.  The cp.async + mma.sync block path (dense_tc_kernel) runs from sm_80: m16n8k32
+// s8 mma and cp.async are sm_80 instructions, and PDL is a no-op below sm_90 (pdl.hpp).  The TMA, bulk-copy and
+// thread-block-cluster kernels (dense_tc_tile_kernel, dense_tc_one_kernel, dense_tc_pair_kernel and the wide kernels)
+// are genuinely sm_90: below sm_90 their launch stubs compile to __trap().  So two gates: kDenseTcOn for the block
+// path, kTmaOn for the TMA family.  A predicate that can reach a TMA launch must answer no when only kDenseTcOn holds,
+// or the caller selects a kernel that only traps (CUDA reports an unspecified launch failure); the layout selector and
+// the wide branches carry the kTmaOn split, and every caller has a plain-projection fallback (dense_proj, native_mmvq).
 
 bool dense_tc_supported(int t, int n_in) noexcept {
     if (!kDenseTcOn) return false;
@@ -1587,8 +1599,8 @@ static void dense_tc_tile(int type, const void* w, const void* x, float* y, int 
 // A window of more columns than one mma takes runs in tiles of kMaxCols columns, each column its own dots (the weights
 // come from L2 after the first tile): a column's bits do not depend on its tile.
 void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
-    if (!kDenseTcOn) {   // sm_86: the kernels are compiled to __trap(); the callers' predicates route around this
-        basalt::log::error("basalt", "dense_tc: no tensor-core path below sm_90 (type %d n_in %d n_out %d)", type, n_in, n_out);
+    if (!kDenseTcOn) {   // below sm_80 no kernel of either family is built: the callers' predicates route around this
+        basalt::log::error("basalt", "dense_tc: no tensor-core path below sm_80 (type %d n_in %d n_out %d)", type, n_in, n_out);
         std::exit(1);
     }
     // int8-row weights: every window width in dense_sk's tiles, so a row's bits do not depend on the window it is in
@@ -1596,7 +1608,7 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
         dense_sk(w, y, n_out, nullptr, nullptr, 0, x, n_in, ncols, stream);
         return;
     }
-    if (ncols > kMaxCols && wide_ok(type, w, x, n_in) && dense_tc_supported(type, n_in, n_out, w)) {
+    if (kTmaOn && ncols > kMaxCols && wide_ok(type, w, x, n_in) && dense_tc_supported(type, n_in, n_out, w)) {
         launch_wide_one(w, x, y, n_in, n_out, ncols, (cudaStream_t) stream);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {
@@ -1612,7 +1624,7 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
 }
 
 bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
-    if (!kDenseTcOn) return false;
+    if (!kTmaOn) return false;   // the pair kernel uses TMA: below sm_90 the callers take two single dense_tc (block) calls
     auto ok = [&](int t) {
         return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row;
     };
@@ -1671,8 +1683,8 @@ static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, in
 
 void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
                    const void* x_q8_1, int n_in, int ncols, void* stream) {
-    if (!kDenseTcOn) {   // sm_86: the kernels are compiled to __trap(); the callers' predicates route around this
-        basalt::log::error("basalt", "dense_tc_pair: no tensor-core path below sm_90 (types %d/%d n_in %d)", t0, t1, n_in);
+    if (!kTmaOn) {   // the pair kernel uses TMA: below sm_90 dense_tc_pair_supported answers no and no caller gets here
+        basalt::log::error("basalt", "dense_tc_pair: no TMA pair path below sm_90 (types %d/%d n_in %d)", t0, t1, n_in);
         std::exit(1);
     }
     if (t0 == kNativeI8Row && t1 == kNativeI8Row && dense_sk_supported(n_in, ncols, n_out0, n_out1, w0, w1, x_q8_1)) {
