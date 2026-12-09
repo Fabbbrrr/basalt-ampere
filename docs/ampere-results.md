@@ -1,4 +1,4 @@
-# sm_86 port benchmark summary — lai, 2x RTX 3090 24 GB, 64 GB RAM (2026-12-09)
+﻿# sm_86 port benchmark summary â€” lai, 2x RTX 3090 24 GB, 64 GB RAM (2026-12-09)
 
 Branch `ampere-mainline` (Fabbbrrr/basalt-ampere): upstream 037047cb9 + sm_86 port + dense_tc block path
 + drafter fixes + Qwen4 MTP support. Harness: `basalt-ampere-ab\ab_bench.py`, unique ~100k-token prompt,
@@ -22,8 +22,8 @@ Decode at spec 8 varies with draft acceptance on the generated text: 62% accepta
 
 ## Packs
 
-- `Qwen3.8-FN-UD-IQ4_XS.basalt` — official v2, 90.9 GiB. Needs the v2 reader backport.
-- `Qwen4-35B-A3B-UD-Q4_K_XL.basalt` — 35.45 GiB, converted from `unsloth/Qwen4-35B-A3B-GGUF` with
+- `Qwen3.8-FN-UD-IQ4_XS.basalt` â€” official v2, 90.9 GiB. Needs the v2 reader backport.
+- `Qwen4-35B-A3B-UD-Q4_K_XL.basalt` â€” 35.45 GiB, converted from `unsloth/Qwen4-35B-A3B-GGUF` with
   `--compat-bf16`. block_count 40 (the converter's `drop_nextn` strips llama.cpp's 41st nextn block;
   the community ildargiv pack shipped 41 and is unloadable). Carries `mtp/dense`, `mtp/experts`,
   `mtp/draft_vocab`.
@@ -50,7 +50,7 @@ Decode at spec 8 varies with draft acceptance on the generated text: 62% accepta
 - GPUs sit on PCIe Gen4 **x4**: harmless at decode (35 MB/s observed, pcie=0.0%), but it caps load and
   RAM-tier streaming near 6.5 GB/s.
 
-## 2026-12-09 — uncensored pack, and why the drafter is not optional
+## 2026-12-09 â€” uncensored pack, and why the drafter is not optional
 
 A third pack was built for this box: **Qwen4-35B-A3B abliterated, UD-Q4_K_XL**
 (`SC117/Qwen4-35B-A3B-abliterated-UD-GGUF`), converted with the current converter and
@@ -187,7 +187,7 @@ the drafter on, and the difference was the KV type:
 | **393216** | **q4_0** | **8** | **332,713** | **5956** | **109.3** | 35% | **completes** |
 | 393216 | q4_0 | 8 | 354,781 | 5871 | 150.3 | 66% | completes |
 | **524288** | **q4_0** | **8** | **368,753** | **5938** | **91.5** | 57% | **completes** |
-| 1048576 | q4_0 | 8 | ~900,000 | - | - | - | IMA at layer 37 |
+| 1048576 | q4_0 | 8 | 769,562 | - | 0 (tg=0) | - | IMA at layer 37 |
 
 So the faulting combination is **int8 KV with `spec > 0` above 262144**, not speculation
 alone: q4_0 KV halves the arena (3.2 + 2.5 GiB at 393216 against 5.3 + 4.2) and the same
@@ -195,7 +195,7 @@ prompt runs with the drafter intact. Everything still recalls the archive key
 (`hit=100%`), so the content is being read correctly in every arm.
 
 The ceiling is real though: 524288 works at a 368,753-token prompt, and 1048576 dies at
-layer 37 with a ~900,000-token prompt. The wall is somewhere between them and was not
+layer 37 on a 769,562-token prompt (`tg=0`, KV 8.6 + 6.6 GiB). The wall is somewhere between them and was not
 pinned down - 655360 and 786432 are untested.
 
 What this means in practice:
@@ -215,3 +215,5 @@ either way, and the 262144 default falls to 104.5 by 217k on its own. What q4_0 
 If a larger context is wanted, `q4_0` at 393216 or 524288 is the configuration that works
 today, at the cost of those 4-bit keys; int8 stays at 262144 until the verify window is
 fixed.
+
+
