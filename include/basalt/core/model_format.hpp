@@ -34,14 +34,19 @@
 namespace basalt::core {
 
 constexpr char kModelMagic[8] = {'B', 'A', 'S', 'A', 'L', 'T', 'M', 'F'};
-constexpr uint32_t kModelVersion = 1;
+// v2 backport (upstream jesdga95/basalt 7a60b7a3d, 2026-11-01): upstream raises kModelVersion to 2 and refuses v1.
+// This branch reads both, because the fp16/two-card build was verified on a v1 pack and must keep loading it.
+// The container layout (magic, version, header, section table, 2 MiB section alignment, 4 KiB tensor alignment)
+// is unchanged between the two versions; only the section set and the meta JSON keys differ.
+constexpr uint32_t kModelVersionMin = 1;
+constexpr uint32_t kModelVersionMax = 2;
 constexpr uint64_t kSectionAlign = 2ull << 20;
 constexpr uint64_t kHeaderBytes = 64ull << 10;
 constexpr uint64_t kTensorAlign = 4096;
 
 struct FileHeader {
     char magic[8];           ///< kModelMagic
-    uint32_t version;        ///< kModelVersion
+    uint32_t version;        ///< kModelVersionMin..kModelVersionMax
     uint32_t n_sections;
     uint64_t file_bytes;     ///< the whole file, for a truncation check
     uint8_t reserved[40];

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -18,6 +19,35 @@ VISION_EXE = "basalt-vision"
 
 def cache_root() -> Path:
     return Path.home() / ".cache" / "basalt"
+
+
+# v2 backport (upstream jesdga95/basalt 7a60b7a3d): a version 2 pack drops meta.sampling and carries the same
+# defaults as general.sampling.* in meta.gguf_kv. Version 1 packs keep meta.sampling; that wins when present.
+GGUF_SAMPLING = {"general.sampling.temp": "temperature", "general.sampling.top_p": "top_p",
+                 "general.sampling.top_k": "top_k", "general.sampling.min_p": "min_p",
+                 "general.sampling.penalty_repeat": "repetition_penalty",
+                 "general.sampling.penalty_last_n": "penalty_last_n"}
+
+
+def _short(v):
+    """A GGUF float32 as the shortest decimal that is the same float32 (0.949999988079071 -> 0.95)."""
+    if not isinstance(v, float):
+        return v
+    bits = struct.pack("<f", v)
+    for digits in range(1, 10):
+        s = float(f"{v:.{digits}g}")
+        if struct.pack("<f", s) == bits:
+            return s
+    return v
+
+
+def sampling_defaults(meta: dict) -> dict:
+    """The model's sampling defaults: meta.sampling (v1) or, failing that, the general.sampling.* keys of
+    meta.gguf_kv (v2), by request field."""
+    if meta.get("sampling"):
+        return dict(meta["sampling"])
+    kv = meta.get("gguf_kv") or {}
+    return {field: _short(kv[key]) for key, field in GGUF_SAMPLING.items() if kv.get(key) is not None}
 
 
 def cache_dir(mf: ModelFile) -> Path:
@@ -110,7 +140,7 @@ def model_config(path: str, engine_bin: str, vision: bool | str = False,
     args += words
     cdir.mkdir(parents=True, exist_ok=True)
     cfg = {"engine_bin": os.path.abspath(engine_bin), "args": args, "model_name": meta.get("name") or "basalt",
-           "sampling": dict(meta.get("sampling") or {}), "log": str(cdir / "engine.log"),
+           "sampling": sampling_defaults(meta), "log": str(cdir / "engine.log"),
            "tokenizer": str(extract_tokenizer(mf))}
     v = vision_config(mf, engine_bin, sidecar=vision != "dynamic") if vision else None
     if v:

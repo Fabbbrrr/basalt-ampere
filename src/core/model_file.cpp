@@ -290,9 +290,12 @@ bool ModelFile::open(const std::string& path, std::string& err) {
         err = path + ": not a .basalt model file (bad magic)";
         return false;
     }
-    if (h.version != kModelVersion) {
-        err = path + ": model file version " + std::to_string(h.version) + ", this build reads " +
-              std::to_string(kModelVersion);
+    // v2 backport (upstream jesdga95/basalt 7a60b7a3d): version 2 is the current container; version 1 stays readable
+    // here because this build's verified packs are v1. Upstream instead refuses v1 and points at
+    // tools/migrations/basalt_v1_to_v2.py.
+    if (h.version < kModelVersionMin || h.version > kModelVersionMax) {
+        err = path + ": model file version " + std::to_string(h.version) + ", this build reads versions " +
+              std::to_string(kModelVersionMin) + " to " + std::to_string(kModelVersionMax);
         return false;
     }
     if (h.n_sections > kMaxSections) { err = path + ": the section table is too long"; return false; }

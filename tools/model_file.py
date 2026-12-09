@@ -16,7 +16,10 @@ import os
 import struct
 
 MAGIC = b"BASALTMF"
+# v2 backport (upstream jesdga95/basalt 7a60b7a3d): the reader accepts version 1 and 2 (same header and section
+# table; v2 changes the section set and meta keys). Writing stays at version 1 on this branch.
 VERSION = 1
+VERSION_MAX = 2
 SECTION_ALIGN = 2 << 20
 HEADER_BYTES = 64 << 10
 TENSOR_ALIGN = 4096                            # inside the `gguf` section
@@ -150,8 +153,8 @@ class ModelFile:
         magic, version, n, file_bytes, _ = HEADER.unpack_from(head, 0)
         if magic != MAGIC:
             raise ValueError(f"{path}: not a .basalt model file")
-        if version != VERSION:
-            raise ValueError(f"{path}: model file version {version}, this build reads {VERSION}")
+        if not VERSION <= version <= VERSION_MAX:
+            raise ValueError(f"{path}: model file version {version}, this build reads versions {VERSION} to {VERSION_MAX}")
         if os.path.getsize(path) < file_bytes:
             raise ValueError(f"{path}: truncated ({os.path.getsize(path)} of {file_bytes} bytes)")
         self.sections: dict[str, tuple[int, int, bytes]] = {}
