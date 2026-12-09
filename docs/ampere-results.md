@@ -83,3 +83,60 @@ The server runs `--lan-only` (the fork's trusted-LAN mode: every interface, no A
 an explicit LAN-only log line instead of the unauthenticated warning) on port 8080,
 `spec 8`, int8 KV, 262144 context, one slot, `ple-io ram`, resident budget 24 GiB.
 The host's local-ai manager owns it as a first-class backend and starts it at logon.
+
+## Long context above 262144: the verify window faults (open)
+
+At single-slot `max-context 393216` the pack loads and prefills correctly - a
+332,713-token prompt ran at 9,175-9,874 tok/s with the archive key recalled
+(`hit=99-100%`) - and then decode dies within about five tokens:
+
+```
+[server] s1 done  pp=332713/0c 35.9s 9257t/s  tg=5 33.9t/s  end=error  hit=100.0%
+basalt serve: error: adaptive tier sync: an illegal memory access was encountered
+[server] warning: the engine exited (code 1) after it reported: verify batch: layer 24 never rang
+                  (an illegal memory access was encountered)
+```
+
+Isolation, all at context 393216 with the same 332,713-token prompt:
+
+| arm | result |
+|---|---|
+| `spec 8`, adaptive tier on, resident experts on | IMA, `tg=5` |
+| `spec 8`, adaptive tier on, resident experts **off** | IMA at the same point |
+| `spec 8`, adaptive tier **off** (`adapt-swaps 0`, `adapt-every 0`) | IMA at the same point |
+| `spec 0`, otherwise default | **completes**: 9,175 prefill, 47.4 decode, `hit=99.4%`, `end=length` |
+
+So this is not memory and not the adaptive tier: KV at 393216 is 5.3 + 4.2 GiB of
+48 GiB, the arena's ceiling is 786432 cells, and the load is clean. The fault is in
+the speculative verify window, and it needs both a context above 262144 and `spec > 0`.
+
+`never rang` is a host watchdog message, not the fault itself. The window's graph is
+launched and the CPU spins on a per-layer sequence counter; when `cudaStreamQuery`
+returns an error before the expected ring, the message reports whatever CUDA said
+(`src/models/qwen4exp/decode/verify/batch_execution.cpp:140`, launch at `:154`, the
+poll loop at `:184-196`). So the illegal access happens in the graph, before that
+layer's ring.
+
+Two sm_86-only paths are the suspects, neither proven:
+
+1. **Top-k selection.** `topk_cluster_launch` refuses `major >= 9`, so Ampere runs
+   `block_topk_wide_kernel` - the one decode kernel whose implementation differs from
+   sm_90 and above. Reading it, the write stays inside `cap_ = 2051` cells; no overrun
+   was found by inspection.
+2. **GDN record specialization.** `src/models/qwen4exp/decode/verify/record_gdn.cpp:92-102`
+   compiles the plain `dec_gdn_rec` when `BASALT_CUDA_CC < 900`, which ignores `segb_`
+   (and `ra.o = v_.y_` at `:130`), while the guard at `:90` lets batch windows with
+   `n > kVerifySegMaxT` take that path.
+
+Upstream has nothing for this in the verify path after our fork point: the only
+commit touching it is 47300561f (MXFP8 routed experts, Blackwell). The nearest
+upstream issue with the same message (#76) is a different bug that is already fixed
+here (e18f42f, `dm_warm` takes its args by value).
+
+Next step if this is taken up: run the engine under `compute-sanitizer` at 393216 with
+a ~300k-token prompt to name the kernel, or build one arm that forces the segmented GDN
+path and one that forces the cluster top-k, and see which removes the fault.
+
+Until then the running choice is **262144**, which is stable at 8547 prefill / 254.8
+decode. A larger context is reachable today only with `spec 0`, which costs decode
+(47 tok/s measured at 332k) - not a trade worth making.
