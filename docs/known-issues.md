@@ -86,3 +86,33 @@ arm that forces the segmented GDN path and one that forces the cluster top-k, an
 removes the fault.
 
 Full measurements and the isolation run-by-run: `docs/ampere-results.md`.
+
+## Prior art: cooperdk/basalt (mixed-gpu)
+
+The only public Basalt fork doing Ampere work is `cooperdk/basalt`, branch `mixed-gpu`
+(referenced in upstream issue #398). Read its `README-peer-cards.md` before assuming a
+sibling solved this.
+
+It does **not** run the main path on an older card. It makes an Ampere (sm_86) or Ada card
+an **expert-tier peer** beside a Blackwell main card (`-DPEER_AMPERE=ON`), and says plainly
+why the other direction is unfinished:
+
+> The main card is still Blackwell. Nothing here changes that. Five files on the main path
+> use sm_90+ features with no fallback - thread-block clusters in `src/kernels/cuda/dense_ops.cu`,
+> raw mbarrier PTX in `src/models/qwen4exp/kernels/hc_fused.cu`, `cp.async.bulk.prefetch` in
+> `qwen4exp/kernels/verify_kernels.cu`, and TMA pipelines in `src/prefill/fp8_gemm.cu` and
+> `src/prefill/fp4_dense.cu` - so an older main card needs real alternative implementations,
+> not a build flag.
+
+That list is the exact surface this fork had to reimplement, and the verify-window fault
+above lives on it. Two of the five were checked against their note and are correctly guarded
+here: `verify_kernels.cu:495` compiles the bulk prefetch out below CC 90 and still reads the
+data through `__ldcg`, and `hc8_gr_read_multi` returns false below CC 90 (`hc8_gr.cu:317`)
+with the draft loader keeping bf16 copies (6501a3dbd). So there is no missed upstream-of-fork
+fix to import: the configuration simply is not supported by anyone else, and the int8-KV
+verify fault is part of that unsupported surface.
+
+Worth taking from them: their peer build proves Ampere kernels can be compiled and exercised
+on the expert tier, and their head-split finding (`q5k_head ... no kernel image`) is the same
+class of mistake - a kernel list that omits the older architecture - so any new sm_86 kernel
+should be added to every head/attention dispatch list, not just the main one.
