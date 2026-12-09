@@ -290,20 +290,44 @@ __device__ __forceinline__ void mbar_init(uint64_t* b, unsigned count) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_addr(b)), "r"(count) : "memory");
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, unsigned parity) {
+#if BASALT_CUDA_CC >= 900
     asm volatile("{\n"
                  ".reg .pred done;\n"
                  "wait_%=:\n"
                  "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1;\n"
                  "@!done bra wait_%=;\n"
-                 "}" ::"r"(smem_addr(b)),
+                 "}"
+                 ::"r"(smem_addr(b)),
                  "r"(parity)
                  : "memory");
+#else
+    // sm_86: try_wait (which may sleep) arrived with sm_90; test_wait polls, and the loop spins exactly as the
+    // sm_90 branch does when try_wait returns false.
+    asm volatile("{\n"
+                 ".reg .pred done;\n"
+                 "wait_%=:\n"
+                 "mbarrier.test_wait.parity.shared::cta.b64 done, [%0], %1;\n"
+                 "@!done bra wait_%=;\n"
+                 "}"
+                 ::"r"(smem_addr(b)),
+                 "r"(parity)
+                 : "memory");
+#endif
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_addr(b)) : "memory");
 }
 __device__ __forceinline__ void mbar_arrive_cp_async(uint64_t* b) {
+#if BASALT_CUDA_CC >= 900
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(smem_addr(b)) : "memory");
+#else
+    // sm_80 cp.async cannot arrive on an mbarrier without also bumping its expected count, so wait for this
+    // thread's copies and arrive in the plain way: correct, and the stage copies no longer overlap the consumer.
+    asm volatile("cp.async.commit_group;\n"
+                 "cp.async.wait_group 0;\n"
+                 "mbarrier.arrive.shared::cta.b64 _, [%0];\n" ::"r"(smem_addr(b))
+                 : "memory");
+#endif
 }
 __device__ __forceinline__ unsigned movmatrix_t(unsigned pair) {
     unsigned v;
@@ -488,7 +512,13 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
             mbar_init(&sm.full[i], 32);   // the producer's cp.async arrivals
             mbar_init(&sm.empty[i], NC);
         }
+#if BASALT_CUDA_CC >= 900
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#else
+        // sm_86: the async proxy fence is sm_90 too.  Every cp.async of this kernel is drained by
+        // cp.async.wait_group 0 in mbar_arrive_cp_async before its arrival, so a warp fence orders the init.
+        __syncwarp();
+#endif
     }
     __syncthreads();
     if (warp == NC) produce<In, HV, DV>(sm, qkv, qk, ctl, head, vstart, chunks, T, lane);
