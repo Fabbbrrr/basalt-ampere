@@ -216,4 +216,27 @@ If a larger context is wanted, `q4_0` at 393216 or 524288 is the configuration t
 today, at the cost of those 4-bit keys; int8 stays at 262144 until the verify window is
 fixed.
 
+### The fault is not a long-context bug: it fires at 262144 as well
 
+A normal pi session at the default 262144 hit the same crash, which corrects the framing
+above. The pattern was:
+
+```
+[server] s1 done  pp=139339/0c      17.8s 7830t/s tg=116 217.9t/s acc=74% end=stop
+[server] s1 done  pp=139627/139454c  0.4s        tg=50  end=error  hit=100.0%
+```
+
+A cold request at depth was fine; the **cache-warm continuation** at the same depth died
+50 tokens in. So the trigger is `int8 KV` + `spec > 0` at attention depth (roughly 100k+),
+with prompt-cache reuse in the mix - not `max-context` above 262144. Everything below
+still holds, but read "above 262144" as "deep enough", and expect it on ordinary chats.
+
+**Running config changed to `kv: q4_0` at 262144.** The same three requests (cold, then two
+cache-warm repeats) all complete with q4_0: 5,206-5,217 prefill, 91-128 decode, 57%
+acceptance, key recalled each time. q4_0 also halves the KV arena (1.7 + 2.2 GiB against
+2.8 + 3.6 at 262144), which is why it dodges the fault: deeper contexts then fit the same
+budget.
+
+The int8 configuration is kept as `F:\Basalt\basalt-q4int8.json` (`local-ai -BasaltModel
+q4int8`) for the day this is fixed. Anyone reproducing the crash should start from that
+file, not from the default.
