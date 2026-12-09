@@ -190,6 +190,8 @@ How a request names a video, and the limits: [video](docs/running.md#video).
 
 ## Documentation
 
+- **Ampere (sm_86) known issues:** [known issues](docs/known-issues.md) - read this first on an RTX 3090. The verify window faults with int8 KV at depth; `kv: q4_0` works, and 1M context is not reachable yet.
+
 - **Run:** [running](docs/running.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
   [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
   [documents](docs/configuration/documents.md),
