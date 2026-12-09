@@ -332,3 +332,74 @@ deliberately outside it.
 Grade: the deadlock is **measured** (probe timeline, `gdn_prompt.cu:505-518`, before/after runs); the fix
 is **measured** (578-token prompt completes, 100 592-token prompt prefills with the key recovered); the
 benchmark numbers are **measured** on one run with one warmup, split mode, no peer duplication.
+
+
+## 11. dense_tc block path restored on sm_86 (builds; hardware run blocked this pass)
+
+`sections 8`'s wholesale gate (`kDenseTcOn = BASALT_CUDA_CC >= 900`) was too broad. Only the
+TMA / bulk-copy / thread-block-cluster kernels are genuinely sm_90. The block path
+(`dense_tc_kernel` -> `dense_tc_block`, `dense_tc.cu:382`) uses `cp.async.cg`
+(`dense_tc.cu:405`) and `mma.sync.aligned.m16n8k32.s8` (`dense_tc.cu:69`) - both sm_80 - and
+PDL is a no-op below sm_90 (`pdl.hpp:65-77`). Commit `41d67f20e` splits the gate:
+
+- Two gate constants (`dense_tc.cu`, host block): `kDenseTcOn = BASALT_CUDA_CC >= 800` (block
+  path) and `kTmaOn = BASALT_CUDA_CC >= 900` (TMA family).
+- Device guards `__CUDA_ARCH__ >= 900 -> >= 800` for the mma helpers (:66), `dense_tc_block`
+  (:378) and the `dense_tc_kernel` body (:490). The tile / one / pair / wide TMA kernels and
+  their `__trap()` stubs stay `>= 900`.
+- `layout_of` picks `one` / `tile` only under `kTmaOn`; sm_86 takes `split1` / `split2` (the
+  block path). `launch` refuses (log + exit) if the block path's smem exceeds sm_86's 99 KB
+  opt-in - measured small here (IQ4_XS split1 ~9.1 KiB, split2 ~16.7 KiB), so it fits.
+- `dense_tc_supported` un-gated to `kDenseTcOn`. `dense_tc_pair_supported` / `dense_tc_pair`
+  stay `kTmaOn`: the pair kernel is TMA-only, so the GDN qkv+z pair falls back to two single
+  `dense_tc` (block) calls on sm_86. The `ncols > kMaxCols` wide int8-row launch is TMA:
+  `kTmaOn`; sm_86 tiles columns through the block path instead.
+
+Bit-exactness note: the block path is the same kernel the ampere-3090 tree ran on this card, so
+it is expected to match that reference. It is **not** bit-identical to the `native_mmvq`
+fallback - `dense_tc.hpp` states the terms are "the native kernels' math with fewer roundings,
+not their bits" - so a greedy-identity test against `native_mmvq` is not the right gate; the
+right gate is a run against the ampere-3090 output, which was not taken this pass.
+
+`cmake --build build-mainline -j 4` -> `BUILD_EXIT 0`. **No GPU run.** Every attempt to start
+`bin\basalt.exe serve` this window failed at `planning weight allocation` with
+`gpu-mode split: GPU 0 ... 0.0 GiB free`: two other clones (`basalt-backports-base`,
+`basalt-backports`) ran back-to-back `basalt-bench` sweeps (pre_32768, pre_131072 at
+`--prefill auto:8192` and `auto:32768`) on both cards for the whole window. The arbiter showed
+free at claim time (16:16) but those processes launched at 16:13, 16:20, 16:27, 16:34; none was
+mine and none was killed. The dense_tc split is therefore **build-verified, runtime-unverified**.
+
+### The three upstream decode costs, as they stand in this tree
+
+- **#1367 (`--max-running` default).** Already 1: `resolve_batch_slots`
+  (`include/basalt/program/flag_rules.hpp:14`) returns 1 for a pooled served start when the flag
+  is unset, and `help.cpp:122` prints "default 1". This tree is at upstream 0.7.2's value; nothing
+  to change. The bench config pins `max-running: 1` anyway.
+- **#777 (`expert_prefetch` / `guess_next` on a <64 MiB L2 card).** No such knob exists for
+  qwen4exp. The "guessed experts' prefetch, left out below 64 MiB L2" gate is only in the
+  inkling2 backend (`src/models/inkling2/session.cpp:69` `kGuessPrefetchMinL2 = 64 << 20`,
+  `:73` the L2 query). qwen4exp has no expert guess-prefetch to toggle, so this cost is not
+  present here and not testable.
+- **#1587 (`plan_cache_complement` budget churn).** The complement budget and the adaptive
+  swaps' free places are sized from one budget in `plan_cache_complement`
+  (`src/core/expert_source.cpp`): `spare_bytes` feeds `ram_tier_pack_bytes` at `:694`, the
+  lend/pack split at `:675`, and `required_spares` at `:748`. Upstream's one-line fix is at the
+  pack-budget call (`:694`): pass `what_fits ? 0 : spare_bytes` so the soft `auto` mode does not
+  reserve swap places out of the complement. A forced `--resident-budget-gib` runs `what_fits ==
+  false`, so the fix would not change this benchmark's config; and the "if decode jumps when
+  adaptive swaps are off" precondition could not be measured (no GPU run). The knobs are
+  `--adapt-swaps` (default 96, `options.hpp:129`) and `--adapt-every`; the fix is identified but
+  deliberately not applied on an unmeasured hunch.
+
+### Full RAM tier (prepared, not measured)
+
+Total physical RAM on lai is 63.9 GiB. The earlier 57.3 tc/s run used a 12 GiB RAM complement, so
+decode streamed part of the stream from the SSD at 100k. A v2 serve config
+(`basalt_densetc_262k.json`) raises `resident-budget-gib` to 40 (from 12/16) with ctx 262144, kv
+int8, spec 0, gpu 0,1 split, to be confirmed against the startup `RAM floor` / `experts live in`
+lines - which the blocked load never reached, so 40 GiB is a target, not a measured floor.
+
+Grade: the gate split is **build-verified** (`BUILD_EXIT 0`) and **runtime-unverified**. The
+#1367 / #777 / #1587 findings are **code-verified** (file:line above), not measured. The 100k
+prefill/decode numbers from section 10 (435.2 / 57.3) still stand as the branch's measured high
+water; nothing in this pass moves them.
