@@ -70,11 +70,12 @@ basalt: warning: no GPU-to-GPU access; cards after the main idle
 
 ### Model file version
 
-The pack on this box, `F:\Basalt\models\Qwen3.8-FN-IQ4_XS.basalt`, is model-file version 1 (`BASALTMF` header,
-`version 1`, 18 sections). This tree reads version 1 (`kModelVersion = 1`,
-`include/basalt/core/model_format.hpp:37`) and loaded it: 60.9 GiB placed across two cards and 16 GiB of RAM. The
-version-2 check (a v2 pack loads instead of `model file version 2, this build reads 1`) cannot be shown here: no v2
-pack exists on the box. Upstream main reads version 2.
+Both packs on this box load. `F:\Basalt\models\Qwen3.8-FN-IQ4_XS.basalt` is version 1 (`BASALTMF` header, `version 1`,
+18 sections with a `profile` section): 60.9 GiB placed across two cards and 16 GiB of RAM, 6.4 GiB of experts on the
+SSD. `F:\Basalt\models\Qwen3.8-FN-UD-IQ4_XS.basalt` is the official version 2 pack (18 sections, `hc8`, no `profile`
+section): 56.2 GiB placed, 2.1 GiB on the SSD, same `gpus: ... main, ... expert tier` line, 10.2 tok/s on a cold
+59-token prompt. The reader now accepts both versions; see [the v2 model file on Ampere](ampere-v2-reader.md) for the
+ported sites and the full logs.
 
 ### Residual risk
 

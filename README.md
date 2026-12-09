@@ -67,6 +67,9 @@ A model is one file: weights, tokenizer, MTP drafter, expert profile and vision 
 
 ## Docs
 
+- [The v2 model file on Ampere](docs/ampere-v2-reader.md): what `.basalt` version 2 changed, what this branch ported
+  to read it beside version 1, the measured load on two RTX 3090s, and the long-term option of porting the sm_86
+  kernels forward into current upstream.
 - [Configuration](docs/configuration/index.md): every setting.
 - [Running](docs/running.md): parallel requests, prompt chunks, memory floors, image input.
 - [basalt-probe](docs/probe.md): measures the machine, the cold decode speed, and suggests values.
