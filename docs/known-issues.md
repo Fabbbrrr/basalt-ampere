@@ -8,7 +8,7 @@ chasing long context or a crash in the verify window.
 
 ## 1. `verify batch: layer N never rang (an illegal memory access)` with int8 KV and spec
 
-**Status: open. Workaround: `kv: q4_0`.**
+**Status: fixed by configuration - `kv-resident` (below). Root cause in the code is still open.**
 
 ## Symptom
 
@@ -116,3 +116,43 @@ Worth taking from them: their peer build proves Ampere kernels can be compiled a
 on the expert tier, and their head-split finding (`q5k_head ... no kernel image`) is the same
 class of mistake - a kernel list that omits the older architecture - so any new sm_86 kernel
 should be added to every head/attention dispatch list, not just the main one.
+
+### Resolution: it is a VRAM-budget fault, and `kv-resident` fixes it
+
+Three KV types failed at different depths, and the depths ordered exactly with the size of
+the KV arena: int8 at ~139k tokens, fp16 at ~194k, q4_0 surviving past 368k. A corruption
+bug would not obey that ordering; a memory budget does. The elastic KV arena grows on
+demand from free VRAM, and the verify window's graphs and scratch need a fixed reservation
+that this growth does not honour - so the deeper the context, the narrower the room, and the
+first victim is the speculative verify window.
+
+Capping how much of each layer's KV stays in VRAM fixes it at int8 quality:
+
+```json
+{ "models": [{ "model": "...", "kv": "int8", "kv-resident": 65536, "max-context": 524288 }] }
+```
+
+`kv-resident` keeps that many cells of each attention layer in VRAM and the whole K/V in
+pinned RAM, streaming the rest. Measured with `kv: int8`, `kv-resident: 65536`, `spec 8`:
+
+| max-context | prompt tokens | prefill tok/s | decode tok/s | acc | result |
+|---|---|---|---|---|---|
+| 262144 | 141,460 | 7224 | 133.6 | 100% | completes |
+| 262144 | 194,240 | 8152 | 164.9 | 100% | completes |
+| 393216 | 309,825 | 7784 | 111.9 | 57% | completes |
+| 524288 | 427,710 | 8380 | 132.5 | 83% | completes |
+| 1048576 | 675,254 | 9012 | 63.8 | 14% | completes |
+
+Every one of these depths crashed without it. Note the prefill never degrades - 7.2k-9k
+tok/s even at 675k tokens - so the long-context reading path was always sound; only the
+drafter's window was starved.
+
+**This is a workaround, not the bug fix.** The code should reserve the verify window's arena
+before letting the KV arena grow, or size the growth against actual free VRAM minus that
+reservation, and say so in the log. Until then `kv-resident` is the supported way to run a
+long context on this fork, and a config without it will crash again the moment a
+conversation reaches the depth its KV type permits.
+
+Recommended defaults, in this fork: `kv: int8` with `kv-resident: 65536` at 524288 context
+(the measured sweet spot: 8,380 prefill / 132.5 decode at 428k depth). 1048576 works but
+decode falls to ~64 tok/s at 675k depth, and acceptance drops to 14%.
