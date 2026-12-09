@@ -1,5 +1,105 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
+> ### This is the `basalt-ampere` fork: Basalt on Ampere (RTX 3090, sm_86)
+>
+> Upstream Basalt requires a **Blackwell** main card (sm_120) and stopped building for older cards on
+> 2026-10-06 (`ab28b7e22`). Its documented position is that a non-Blackwell card may only act as a peer
+> expert tier (`-DPEER_AMPERE=ON`, PR 442) or a vision sidecar (PR 399). The open question *"can a 3090 be
+> the main card?"* is upstream issue #1947, unanswered.
+>
+> **This fork answers it with working code.** It takes current upstream, restores an sm_86 build, and runs
+> the whole engine on two RTX 3090s: main card, expert tier, drafter, 262144 context, OpenAI/Anthropic API
+> and the web UI. Every number below was measured on the hardware the fork targets, not projected.
+>
+> **Hardware tested:** 2x RTX 3090 24 GB (GA102, sm_86, 6 MiB L2), 64 GB system RAM, Windows 11 x64,
+> CUDA 13.4, MSVC 19.44, CMake + Ninja, F: NVMe. Note the cards run at **PCIe Gen4 x4** on this box: that
+> costs load time and RAM-tier streaming (~6.5 GB/s measured) but not decode, where traffic stays near
+> 35 MB/s and `pcie=0.0%` of experts cross the bus.
+>
+> #### Measured, 262144 context, ~100k-token prompt, `ab_bench.py`
+>
+> | model / pack | spec | prefill tok/s | decode tok/s | notes |
+> |---|---|---|---|---|
+> | Strata 0.1.56, Qwen3.8 orca IQ4_XS | 4 | 1902 | 113.1 | the engine this fork replaces, for reference |
+> | **Qwen3.8-Flash-Next UD-IQ4_XS** | 0 | 2758 | 61.6 | |
+> | **Qwen3.8-Flash-Next UD-IQ4_XS** | 8 | 2269 | **125.9** | draft acceptance 70-78% |
+> | **Qwen4-35B-A3B UD-Q4_K_XL** | 0 | 9180 | 98.4 | 41.2 GiB placed, KV 3.6 + 2.4 GiB |
+> | **Qwen4-35B-A3B UD-Q4_K_XL** | 8 | 8598 | **157.8 - 242.6** | acceptance-dependent: 62% gave 157.8, 77% gave 242.6 |
+>
+> All runs recalled the buried `ARCHIVE-KEY`, so the numbers are not from truncated prompts.
+>
+> #### What this fork changes, and why
+>
+> 1. **The build accepts sm_86** (`cmake/target_arch.cmake`), and the card checks are capability-based
+>    instead of sm_120-only.
+> 2. **The sm_90 asm family is gated, not deleted.** TMA/`cp.async.bulk`, thread-block clusters,
+>    `griddepcontrol` and FP8 block-scaled MMA stay behind `>= 900`; everything Ampere *does* have
+>    (`cp.async`, `mma.sync`, dp4a, cuBLAS int8) is used. Where a Blackwell kernel has a usable Ampere
+>    form, the port compiles it: `dense_ops` runs a no-cluster `GP_S = 1` path, `gdn_prompt` keeps its
+>    `cp.async` pipeline, `i8_gemm` uses dp4a or cuBLAS `COMPUTE_32I`.
+> 3. **`dense_tc` is split, not disabled.** Only the TMA variants are sm_90; the `cp.async.cg` +
+>    `mma.sync.m16n8k32.s8` block path (`dense_tc.cu:378`) now builds and runs on a 3090. Before this,
+>    the support predicate ignored the architecture and a `__trap()` stub was selected: it reported as
+>    `verify batch: layer 0 never rang (unspecified launch failure)`.
+> 4. **Two real bugs fixed, both found by measurement:**
+>    - the GDN prompt-chunk deadlock: `__syncwarp()` was called inside `if (threadIdx.x == 0)`, so warp 0
+>      never reached the `__syncthreads()` and the CTA never started (`gdn_prompt.cu:505-518`). It pinned
+>      a card at 100% and the stall guard fired on any prompt over ~70 tokens.
+>    - the drafter NaN: `hc8_only()` returned true unconditionally (`hc_fused.cu:1859`) while the only
+>      reader of the 8-bit hyper-connection copies is a cluster kernel this port refuses. Every draft
+>      logit was zero, so speculative decoding accepted 0% and cost 2.2x on decode.
+> 5. **The v2 model file is readable.** Upstream moved the container to version 2; the fork backports the
+>    v2 reader (and the profile fallback a v2 pack needs) so the official packs load.
+> 6. **Qwen4's drafter works.** `Mtp` derives its widths from the manifest instead of hardcoding
+>    Qwen3.8's 2560/640/512, and `MtpGguf` ingests llama.cpp-style next-n GGUFs (split `eh_proj`, split
+>    `hc_*`, interleaved gate/up experts into the engine's Q2_0 blob layout).
+>
+> #### What is not done, and what is left out
+>
+> - **No NVFP4, FP8, MXFP8 or Q8-TMA path.** Ampere has no block-scaled FP8 tensor core and no TMA. Those
+>   kernels refuse loudly rather than emulate, so the official NVFP4/MXFP8 packs cannot run here.
+> - **No QSA v3 prompt attention, no window-gemm products, no cluster MoE.** They fall back to the older
+>   kernels; that is where some of the prefill gap comes from.
+> - **`mid_chain` is unfused on this port** (`device not covered (82 SMs ...)`), which is also why the
+>   verify-window correctness fix cannot close its bug here: `--spec 7/8` still differs from `--spec 2-6`
+>   in greedy output on this branch. That is a known, open defect.
+> - **Qwen4 spills 7.7 GiB of experts to RAM** at 262144 context (cuda0 9.9 / cuda1 12.9 / ram 7.7). The
+>   cards finish at 19.0 / 22.4 GB, so this is a tuning target, not a wall.
+> - **Speculation costs ~6-8% prefill** because the drafter runs its own prompt pass.
+> - **No quality gate has been run yet.** Greedy identity against llama.cpp on the same GGUF, and a
+>   perplexity/KLD comparison, are designed (`tools/greedy_identity.py`, `tools/ppl_gate.py`) but not
+>   executed. Treat output quality as unverified until they are.
+> - **Context beyond 262144 is untested** on Qwen4, though it advertises 1,048,576 and its KV cost is
+>   cheap (only 10 of 40 layers carry full attention).
+> - **Not upstreamed.** This fork is outside upstream's supported boundary on purpose. Nothing here is
+>   sent to `jesdga95/basalt`.
+>
+> #### Branches
+>
+> | branch | what it is |
+> |---|---|
+> | `ampere-mainline` | **current upstream + the sm_86 port. This is the one to use.** |
+> | `ampere-3090` | the older tree (2026-10-30) + the dual-GPU expert-tier patch + the v2 reader. Slower prefill (535 vs 2269), kept for reference and as a fallback. |
+> | `ampere-backports` | two upstream fixes ported onto the old tree (q6k head rescore, mid-chain windows). Note that the mid-chain fix cannot take effect on Ampere. |
+>
+> Details, per-change measurements and the failure log: [`docs/ampere-mainline.md`](docs/ampere-mainline.md).
+> The benchmark table and method: [`docs/ampere-results.md`](docs/ampere-results.md).
+>
+> #### Build (Windows x64, sm_86)
+>
+> ```bat
+> call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+> set PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4\bin;%PATH%
+> cmake -S . -B build-ampere -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
+> cmake --build build-ampere -j 12
+> bin\basalt.exe serve --config <your-v2-config.json>
+> ```
+>
+> On this box `cmake` lives in a venv (`F:\Strata-kit\.venv\Scripts`), and the serve layer needs a Python
+> with `regex` installed ahead of the system one. Both are environment facts, not repo requirements.
+
+---
+
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs
 on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
 (Arm64, sm_121), with what does not fit in VRAM
