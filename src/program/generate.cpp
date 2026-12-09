@@ -719,6 +719,30 @@ int main(int argc, char** argv) {
         o.native_shards = {o.model};
         if (!srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty()) o.mtp = o.model;
         if (!srcs.profile.empty()) o.expert_profile = o.model + "#profile";
+        // v2 backport (upstream jesdga95/basalt 7a60b7a3d): a version 2 pack has no `profile` section; the expert
+        // profile is placement policy and lives in the source tree as data/profiles/<arch>-<blocks>x<experts>.prof.
+        // A version 1 pack keeps its own section and is never overridden by this.
+        if (srcs.profile.empty()) {
+            const basalt::core::Json& meta = model_file.meta();
+            const basalt::core::Json* kv = meta.get("gguf_kv");
+            const basalt::core::Json* arch = kv ? kv->get("general.architecture") : nullptr;
+            if (arch != nullptr && arch->is_string() && !arch->s.empty()) {
+                const basalt::core::Json* nl = kv->get(arch->s + ".block_count");
+                const basalt::core::Json* ne = kv->get(arch->s + ".expert_count");
+                if (nl != nullptr && ne != nullptr && nl->type == basalt::core::Json::Type::Int &&
+                    ne->type == basalt::core::Json::Type::Int && !nl->neg && !ne->neg) {
+                    const std::string prof = std::string(BASALT_SOURCE_DIR) + "/data/profiles/" + arch->s + "-" +
+                                             std::to_string(nl->u64()) + "x" + std::to_string(ne->u64()) + ".prof";
+                    uint64_t prof_bytes = 0;
+                    if (basalt::platform::file_size(prof, prof_bytes) && prof_bytes > 0) {
+                        srcs.profile = basalt::core::FileRange(prof);
+                        o.expert_profile = prof;
+                    } else {
+                        basalt::log::info("basalt", "no expert profile for %s", arch->s.c_str());
+                    }
+                }
+            }
+        }
         // the 8-bit hyper-connection copies, unless this run is making them
         if (!srcs.hc8.empty() && o.dump_hc8.empty()) {
             std::map<std::string, basalt::core::Hc8Copy> table;

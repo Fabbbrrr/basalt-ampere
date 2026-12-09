@@ -35,6 +35,7 @@ for k in ("sampling", "profile", "hc8", "adapter"):
 kv = meta.get("gguf_kv") or {}
 print("sampling keys in gguf_kv:", {k: v for k, v in kv.items() if "sampling" in k})
 print("general.architecture:", kv.get("general.architecture"), "| n_layers:", kv.get("general.block_count"))
+print("count keys:", {k: v for k, v in kv.items() if "count" in k or "architecture" in k})
 print("tensors:", len(meta.get("tensors") or {}))
 lay = read("experts.layout").decode()
 lines = lay.splitlines()
