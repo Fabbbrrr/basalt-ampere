@@ -539,6 +539,12 @@ class Mtp:
         for n in MTP_EXPERTS:
             if n not in self.manifest:
                 raise ConvertError(f"{mf}: tensor {n} is missing")
+        # the drafter's widths come from its own tensors (gate_up_proj [ne, 2*ff, h], down [ne, h, ff]): a pruned target
+        # keeps the canonical drafter, and a model of other widths brings its own
+        gu, dn = (self.manifest[n]["shape"] for n in MTP_EXPERTS)
+        if len(gu) != 3 or len(dn) != 3 or int(dn[1]) != int(gu[2]) or int(dn[2]) * 2 != int(gu[1]):
+            raise ConvertError(f"{mf}: unexpected drafter expert shapes {gu} {dn}")
+        self.ne, self.ff, self.h = int(gu[0]), int(gu[1]) // 2, int(gu[2])
         self.dense_lines: list[str] = []
         self.dense_bytes = 0
 
@@ -597,20 +603,243 @@ class Mtp:
 
     @property
     def expert_bytes(self) -> int:
-        return MTP_NE * 3 * (MTP_H * MTP_FF * 18 // 64)
+        return self.ne * 3 * (self.h * self.ff * 18 // 64)
 
     def expert_chunks(self, pool=None, depth: int = 16):
         """512 blobs, one per expert; each expert is quantized to Q2_0 on its own, so the memory stays small."""
         gu_t, dn_t = (self.manifest[n] for n in MTP_EXPERTS)
-        if gu_t["shape"] != [MTP_NE, 2 * MTP_FF, MTP_H] or dn_t["shape"] != [MTP_NE, MTP_H, MTP_FF]:
+        if gu_t["shape"] != [self.ne, 2 * self.ff, self.h] or dn_t["shape"] != [self.ne, self.h, self.ff]:
             raise ConvertError(f"unexpected drafter expert shapes {gu_t['shape']} {dn_t['shape']}")
         gu_path, dn_path = str(self.src / gu_t["file"]), str(self.src / dn_t["file"])
-        jobs = ((gu_path, dn_path, MTP_H, MTP_FF, e) for e in range(MTP_NE))
+        jobs = ((gu_path, dn_path, self.h, self.ff, e) for e in range(self.ne))
         if pool is not None:
             yield from bounded_imap(pool, _mtp_expert_job, jobs, depth)
             return
         for j in jobs:
             yield _mtp_expert_job(j)
+
+
+def _mtp_gguf_expert_job(args):
+    """One expert of a llama.cpp-style drafter GGUF: gate and up are the same [h, ff, ne] tensor's blocks, each expert's
+        ff*h values contiguous; down is [ff, h, ne].  Q2_0 into the engine's blob layout (gate/up interleaved)."""
+    path, base, gate_off, up_off, dn_off, h, ff, e = args
+    n = ff * h
+    with open(path, "rb") as f:
+        f.seek(base + gate_off + e * n * 2)
+        gate = np.fromfile(f, dtype="<u2", count=n)
+        f.seek(base + up_off + e * n * 2)
+        up = np.fromfile(f, dtype="<u2", count=n)
+        f.seek(base + dn_off + e * n * 2)
+        dn = np.fromfile(f, dtype="<u2", count=n)
+    gu = q2_0(_bf16_to_f32(np.concatenate([gate, up]))).reshape(2 * ff, h // 64, 18)
+    d = q2_0(_bf16_to_f32(dn)).reshape(h, ff // 64, 18)
+    return mtp_blob(gu, d)
+
+
+class MtpGguf:
+    """The draft layer's sections from a llama.cpp-style GGUF that carries the model's next-n layer as its last blocks
+    (Unsloth's and bartowski's Qwen4 MTP GGUFs: block_count 41, the drafter's tensors under blk.<block_count-1>.*).
+    Its widths come from the GGUF: H = embedding_length, FF = expert_shared_feed_forward_length, NE = expert_count,
+    the hyper-connection's count and low_rank.  The next-n projections are `nextn.eh_proj` [2H, H] over the
+    concatenated [enorm(embed), hnorm(R)]; its two H-wide input halves become `fc_embedding` (the embedding side) and
+    `fc_hidden` (the residual side, applied per stream), which the engine's Flash-Next drafter already runs.  The
+    routed experts are split gate/up/down tensors, not the fused gate_up_proj the checkpoint drafter has."""
+
+    tuned = None
+    tuned_sha256 = None
+
+    def __init__(self, src):
+        from gguf_reader import GGUFFile
+        self.src = pathlib.Path(src)
+        g = GGUFFile(self.src)
+        md = g.metadata
+        arch = md.get("general.architecture")
+        if arch != "qwen4exp":
+            raise ConvertError(f"{self.src}: architecture {arch!r}, not qwen4exp")
+        n, k = int(md.get("qwen4exp.block_count") or 0), int(md.get("qwen4exp.nextn_predict_layers") or 0)
+        if k != 1 or n < 2:
+            raise ConvertError(f"{self.src}: needs exactly one next-n layer (block_count {n}, "
+                               f"nextn_predict_layers {k})")
+        self.layer = n - k
+        self.H = int(md["qwen4exp.embedding_length"])
+        self.FF = int(md["qwen4exp.expert_shared_feed_forward_length"])
+        self.NE = int(md["qwen4exp.expert_count"])
+        self.ne = self.NE
+        self.LR = int(md["qwen4exp.hyper_connection.low_rank"])
+        self.HC = int(md["qwen4exp.hyper_connection.count"])
+        if min(self.H, self.FF, self.NE, self.LR, self.HC) <= 0:
+            raise ConvertError(f"{self.src}: a drafter width is zero (embedding {self.H}, ff {self.FF}, "
+                               f"experts {self.NE}, hc {self.HC}, low_rank {self.LR})")
+        self.dim = self.HC * self.H
+        self.path = g.path
+        self.data = g.data_start
+        pref = f"blk.{self.layer}."
+        self.t = {t.name[len(pref):]: t for t in g.tensors if t.name.startswith(pref)}
+        self._validate()
+        self.dense_lines: list[str] = []
+        self.dense_bytes = 0
+
+    def _shape(self, short):
+        t = self.t.get(short)
+        if t is None:
+            raise ConvertError(f"{self.src}: missing drafter tensor blk.{self.layer}.{short}")
+        return [int(x) for x in t.shape]
+
+    def _validate(self):
+        H, FF, NE, LR, HC, dim = self.H, self.FF, self.NE, self.LR, self.HC, self.dim
+        need = {
+            "nextn.eh_proj.weight": [2 * H, H],
+            "nextn.enorm.weight": [H], "nextn.hnorm.weight": [dim],
+            "nextn.hc_head_norm.weight": [dim], "nextn.hc_head_down.weight": [dim, LR],
+            "nextn.hc_head_up.weight": [LR, dim],
+            "hc_attn_norm.weight": [dim], "hc_attn_up.weight": [LR, dim],
+            "hc_attn_down_inject.weight": [dim, LR + HC],
+            "hc_ffn_norm.weight": [dim], "hc_ffn_up.weight": [LR, dim],
+            "hc_ffn_down_inject.weight": [dim, LR + HC],
+            "ffn_gate_inp.weight": [H, NE], "ffn_gate_inp_shexp.weight": [H, 1],
+            "ffn_gate_shexp.weight": [H, FF], "ffn_up_shexp.weight": [H, FF], "ffn_down_shexp.weight": [FF, H],
+            "ffn_gate_exps.weight": [H, FF, NE], "ffn_up_exps.weight": [H, FF, NE],
+            "ffn_down_exps.weight": [FF, H, NE],
+        }
+        for short, shape in need.items():
+            got = self._shape(short)
+            if got != shape:
+                raise ConvertError(f"{self.src}: blk.{self.layer}.{short} is {got}, expected {shape}")
+        for short in ("attn_q.weight", "attn_k.weight", "attn_v.weight"):
+            if self._shape(short)[0] != H:
+                raise ConvertError(f"{self.src}: blk.{self.layer}.{short} does not take {H} values")
+        for short in ("attn_output.weight", "attn_q_norm.weight", "attn_k_norm.weight"):
+            self._shape(short)
+
+    def _u16(self, short):
+        """A tensor's values as BF16 bits (uint16).  An F32 tensor (the routers are F32 in these GGUFs) is rounded to
+        nearest even, the form the engine reads the routers in; the BF16 experts and projections stay exact."""
+        t = self.t[short]
+        n = int(np.prod(t.shape))
+        with open(self.path, "rb") as f:
+            f.seek(self.data + t.offset)
+            if t.type_name == "BF16":
+                return np.fromfile(f, dtype="<u2", count=n)
+            if t.type_name == "F32":
+                u = np.fromfile(f, dtype="<f4", count=n).view(np.uint32)
+                return ((u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) >>
+                        np.uint32(16)).astype("<u2")
+        raise ConvertError(f"{self.src}: blk.{self.layer}.{short} is {t.type_name}; this path reads BF16 or F32")
+
+    def _f32(self, short):
+        t = self.t[short]
+        n = int(np.prod(t.shape))
+        with open(self.path, "rb") as f:
+            f.seek(self.data + t.offset)
+            if t.type_name == "F32":
+                return np.fromfile(f, dtype="<f4", count=n)
+            if t.type_name == "BF16":
+                return _bf16_to_f32(np.fromfile(f, dtype="<u2", count=n))
+        raise ConvertError(f"{self.src}: blk.{self.layer}.{short} is {t.type_name}; a norm is F32 or BF16")
+
+    def _q8(self, short):
+        """(rows, cols, Q8_0 bytes) of a [in, out] GGUF projection, read as out rows of in values."""
+        t = self.t[short]
+        if t.type_name != "BF16":
+            raise ConvertError(f"{self.src}: blk.{self.layer}.{short} is {t.type_name}; this path reads BF16")
+        rows, cols = int(t.shape[1]), int(t.shape[0])
+        return rows, cols, q8_0(_bf16_to_f32(self._u16(short)).reshape(rows, cols))
+
+    def _dense_items(self):
+        H, FF, NE, LR, HC, dim = self.H, self.FF, self.NE, self.LR, self.HC, self.dim
+        items = []
+        # the next-n projections: eh_proj's two H-wide input halves become fc_embedding (embedding side) and fc_hidden
+        eh = _bf16_to_f32(self._u16("nextn.eh_proj.weight")).reshape(H, 2 * H)
+        items.append(("fc_embedding.weight", "q8_0", H, H, q8_0(np.ascontiguousarray(eh[:, :H]))))
+        items.append(("fc_hidden.weight", "q8_0", H, H, q8_0(np.ascontiguousarray(eh[:, H:]))))
+        for name, short in (("pre_fc_norm_embedding.weight", "nextn.enorm.weight"),
+                            ("pre_fc_norm_hidden.weight", "nextn.hnorm.weight")):
+            v = self._f32(short).astype(np.float32)
+            items.append((name, "f32", 1, int(v.size), v.tobytes()))
+        # the next-n block's attention: projections Q8_0, norms F32
+        for name, short in (("self_attn.q_proj.weight", "attn_q.weight"),
+                            ("self_attn.k_proj.weight", "attn_k.weight"),
+                            ("self_attn.v_proj.weight", "attn_v.weight"),
+                            ("self_attn.o_proj.weight", "attn_output.weight")):
+            rows, cols, raw = self._q8(short)
+            items.append((name, "q8_0", rows, cols, raw))
+        for name, short in (("self_attn.q_norm.weight", "attn_q_norm.weight"),
+                            ("self_attn.k_norm.weight", "attn_k_norm.weight")):
+            v = self._f32(short).astype(np.float32)
+            items.append((name, "f32", 1, int(v.size), v.tobytes()))
+        # the hyper-connections: norm F32, up BF16, down and block_inject split from one [dim, lr+count] tensor
+        for p, short in (("attn_hyper_connection", "hc_attn"), ("mlp_hyper_connection", "hc_ffn"),
+                         ("hyper_connection_mixer", None)):
+            if short is None:      # the final mixer's tensors are nextn.hc_head_*
+                nrm, up, dn = "nextn.hc_head_norm.weight", "nextn.hc_head_up.weight", "nextn.hc_head_down.weight"
+                di = None
+            else:
+                nrm, up, dn = f"{short}_norm.weight", f"{short}_up.weight", f"{short}_down_inject.weight"
+                di = dn
+            v = self._f32(nrm).astype(np.float32)
+            items.append((f"{p}.hc_norm.weight", "f32", 1, int(v.size), v.tobytes()))
+            items.append((f"{p}.input_mix_weight_up.weight", "bf16", dim, LR, self._u16(up).tobytes()))
+            down = self._u16(dn)
+            items.append((f"{p}.input_mix_weight_down.weight", "bf16", LR, dim, down[:LR * dim].tobytes()))
+            if di is not None:
+                items.append((f"{p}.block_inject_weight.weight", "bf16", HC, dim, down[LR * dim:].tobytes()))
+        # MoE: router, shared expert projections, shared-expert gate
+        rows, cols, raw = self._q8("ffn_gate_shexp.weight")
+        items.append(("mlp.shared_expert.gate_proj.weight", "q8_0", rows, cols, raw))
+        rows, cols, raw = self._q8("ffn_up_shexp.weight")
+        items.append(("mlp.shared_expert.up_proj.weight", "q8_0", rows, cols, raw))
+        rows, cols, raw = self._q8("ffn_down_shexp.weight")
+        items.append(("mlp.shared_expert.down_proj.weight", "q8_0", rows, cols, raw))
+        items.append(("mlp.gate.weight", "bf16", NE, H, self._u16("ffn_gate_inp.weight").tobytes()))
+        items.append(("mlp.shared_expert_gate.weight", "bf16", 1, H,
+                      self._u16("ffn_gate_inp_shexp.weight").tobytes()))
+        return items
+
+    def dense_chunks(self):
+        off = 0
+        for name, kind, rows, cols, raw in self._dense_items():
+            pad = (-off) % 256
+            if pad:
+                yield b"\0" * pad
+                off += pad
+            yield raw
+            self.dense_lines.append(f"{name} {kind} {int(rows)} {int(cols)} {off} {len(raw)}")
+            off += len(raw)
+        self.dense_bytes = off
+
+    def dense_index(self) -> bytes:
+        return ("\n".join(self.dense_lines) + "\n").encode("utf-8")
+
+    @property
+    def expert_bytes(self) -> int:
+        return self.NE * 3 * (self.H * self.FF * 18 // 64)
+
+    def expert_chunks(self, pool=None, depth: int = 16):
+        """One Q2_0 blob per expert, each quantized on its own."""
+        base = self.data
+        gate_off = self.t["ffn_gate_exps.weight"].offset
+        up_off = self.t["ffn_up_exps.weight"].offset
+        dn_off = self.t["ffn_down_exps.weight"].offset
+        jobs = ((str(self.path), base, gate_off, up_off, dn_off, self.H, self.FF, e) for e in range(self.NE))
+        if pool is not None:
+            yield from bounded_imap(pool, _mtp_gguf_expert_job, jobs, depth)
+            return
+        for j in jobs:
+            yield _mtp_gguf_expert_job(j)
+
+    def source_sha256(self) -> str:
+        h = hashlib.sha256()
+        with open(self.src, "rb") as f:
+            for b in iter(lambda: f.read(1 << 24), b""):
+                h.update(b)
+        return h.hexdigest()
+
+
+def open_mtp(src, tuned_dense=None):
+    """The drafter's sections from a fetched directory (mtp_fetch.py, Flash-Next's schema) or a llama.cpp-style GGUF
+    carrying the next-n layer as its last block (Unsloth's Qwen4 MTP files)."""
+    p = pathlib.Path(src)
+    return MtpGguf(p) if p.is_file() else Mtp(p, tuned_dense)
 
 
 def draft_vocab_bytes(path, n_vocab: int | None = None) -> bytes:

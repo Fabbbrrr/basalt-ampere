@@ -446,3 +446,49 @@ state, or noise between loads.
 
 Grade: cause **measured** (NaN sample, zero logits, 0% acceptance reproduced in 4 requests);
 fix **measured** at 100k with the acc line above.
+
+## 13. Qwen4-35B-A3B speculative decoding: the drafter from a llama.cpp-style GGUF
+
+Qwen3.8-Flash-Next's drafter reached the pack only from `mtp_fetch.py`'s Flash-Next-schema directory
+(`mtp.layers.0.*`, hardcoded H=2560, FF=640, NE=512). Qwen4-35B-A3B ships its MTP layer as llama.cpp
+blocks instead: `unsloth/Qwen4-35B-A3B-GGUF`'s `MTP/mtp-...-BF16.gguf` is a 41-block GGUF whose last block
+(`blk.40.*`) is the drafter (H=2048, FF=512, 256 experts, split gate/up, and Qwen4's hyper-connections).
+The engine's `MtpDrafter` already runs on `ModelGeometry` widths, so the work was all in the converter.
+
+**Converter change** (`tools/convert/model_sections.py`, `convert.py`):
+
+- `Mtp` now reads H, FF and NE from the manifest's own expert shapes (`gate_up_proj [ne, 2*ff, h]`,
+  `down_proj [ne, h, ff]`) instead of the module constants. For the Flash-Next manifest the derived values
+  equal 2560/640/512, so `mtp/dense` and `mtp/experts` stay byte-identical (the expert-blob formula
+  `ne * 3 * (h*ff*18//64)` evaluates to the same 707,788,800 bytes the Qwen3.8 pack holds).
+- New `MtpGguf` (through `open_mtp`) reads a llama.cpp-style next-n GGUF. `nextn.eh_proj [2H, H]` is split
+  into its two H-wide input halves: `fc_embedding` (the `enorm` side) and `fc_hidden` (the `hnorm` side,
+  which the engine applies per hyper-connection stream); `nextn.enorm`/`hnorm` become the two pre-projections'
+  norms; the block's `hc_*_down_inject [dim, lr+count]` splits into `input_mix_weight_down` and
+  `block_inject`; `nextn.hc_head_*` is the final mixer. The routed experts are separate `ffn_gate_exps`,
+  `ffn_up_exps`, `ffn_down_exps` tensors, interleaved to the engine's Q2_0 blob layout. It refuses a GGUF
+  whose architecture is not `qwen4exp`, whose widths are zero, or whose tensors do not match the geometry.
+- The shipped `data/draft-vocab/qwen4-mtp.txt` (n_vocab=248320, exactly this model's vocabulary) is applied
+  automatically for a Qwen4 MTP GGUF, as the checkpoint path already did.
+
+Re-converted `Qwen4-35B-A3B-UD-Q4_K_XL.basalt` with `--mtp-source`/`--force`: 35.455 GiB, block_count still
+40, `mtp/dense` 67.7 MiB, `mtp/experts` 226.5 MiB, `mtp/draft_vocab` 424,224 bytes. The drafter loads to
+`draft head over 106056 tokens` (40282 base + 65774 added rows).
+
+**Measured** (2x RTX 3090 sm_86, layer split 0-18/19-39, `max-context 262144`, int8 KV, resident experts
+24 GiB, `ab_bench.py --target-tokens 100000 --max-tokens 4096 --chars-per-token 3.657`, 1 warmup + 1 run):
+
+| arm | prompt | prefill tok/s | decode tok/s | acc | dl |
+|---|---|---|---|---|---|
+| spec 0 | 100,593 | 9268 | 98.7 | - | - |
+| spec 4 (50-token prompt) | 50 | - | 180.1 | 82% | 3.0 |
+| spec 8 | 100,664 | 8551 | **242.6** | 77% | 4.5 |
+
+Consulting `dl` is drafted tokens per verify window. Speculative decoding is 2.46x the spec-0 decode rate at
+the same 262144-context config; acceptance (77-82%) is in Qwen3.8's 70-78% band. Prefill reads 8% lower
+(8551 vs 9268) - the drafter's prompt pass is not free, and this was one run each, not repeated.
+
+Grades: the pack's `mtp` section and block_count are **measured** (read back with `ModelFile`); acceptance and
+decode are **measured** from the serve `s1 done` line and the harness SUMMARY. Prefill's 8% is a single-pair
+observation, not a claim.
+
