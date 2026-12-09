@@ -403,3 +403,46 @@ Grade: the gate split is **build-verified** (`BUILD_EXIT 0`) and **runtime-unver
 #1367 / #777 / #1587 findings are **code-verified** (file:line above), not measured. The 100k
 prefill/decode numbers from section 10 (435.2 / 57.3) still stand as the branch's measured high
 water; nothing in this pass moves them.
+
+## 12. Speculative decoding: 0% acceptance was a NaN draft layer (fixed, measured)
+
+`--spec 8` on this branch reported `acc=0%` and 28.3 decode tok/s against 61.6 at `--spec 0` -
+every draft rejected, at ~7 drafts offered and 1 token kept per window. The drafts were not
+wrong guesses: they were token id 0, every time, with a reported probability of 1.0.
+Greedy output at spec 8 stayed coherent, so the verifier was fine and the drafter alone was
+broken.
+
+**Cause.** `hc8_only()` (`src/models/qwen4exp/kernels/hc_fused.cu:1859`) answers true
+unconditionally, so the draft layer's hyper-connection matrices are never loaded as bf16
+(`src/models/qwen4exp/decode/mtp/load.cpp:49`, the same test sizes the blob at
+`decode/mtp/tensors.cpp:53`). The only reader that can use those 8-bit copies is
+`hc8_gr_read_multi` (`src/models/qwen4exp/kernels/hc8_gr.cu:317`), whose down read is one
+cluster of CTAs through distributed shared memory. The sm_86 port gates it to
+`BASALT_CUDA_CC < 90 -> return false`, so every fused hyper-connection read in the drafter
+(`fused_gr_read` / `fused_gr_read_multi`, `kernels/fused_gr_body.inc:681,705`) fell through to
+the plain bf16 kernels - which then read the int8 copy's address as bf16. Sample values came
+back NaN (measured: `sample_[0..7] = nan`), the drafter's head quantizer zeroed them
+(`q8_1_finite`), all 40525 draft logits came out exactly 0, greedy argmax picked row 0 and the
+verifier rejected it every window.
+
+**Fix** (`hc8_read_supported()`, 13 lines over 4 files): the loader keeps the bf16 matrices
+when this build cannot read the 8-bit copies, so the drafter's reads take the plain path that
+the main model already uses. Costs 37.5 MiB of VRAM on the draft layer; the main model's
+matrices are untouched.
+
+**Measured** (same box, official v2 pack `Qwen3.8-FN-UD-IQ4_XS.basalt`, 262144 ctx, int8 KV,
+gpu 0,1 split, 34.5 GiB RAM tier, 100k-token prompt, `ab_bench.py`, 2 runs):
+
+| arm | prefill | decode | acc |
+|---|---|---|---|
+| spec 8, before | 2597.5 | 28.3 | 0 of 28658 (0%) |
+| spec 8, after | 2272.9 | **108.6** | 73.7% (1914/2597), 68.6% (2819/4112) |
+| spec 0, before | 2757.9 | 61.6 | - |
+
+Speculative decoding is now 1.76x the spec-0 decode rate instead of a 2.2x loss. Prefill reads
+2272.9 against 2757.9: the two spec-0 runs predate the fix, and prefill was not re-run here, so
+that 18% is unexamined - it may be the draft layer's own prefill pass, the day's RAM/thermal
+state, or noise between loads.
+
+Grade: cause **measured** (NaN sample, zero logits, 0% acceptance reproduced in 4 requests);
+fix **measured** at 100k with the acc line above.
