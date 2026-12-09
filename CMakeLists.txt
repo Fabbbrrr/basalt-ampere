@@ -2590,7 +2590,12 @@ target_link_libraries(model_qwen4exp_moe_fused PUBLIC mmq ${_gpu_runtime_target}
 target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_moe_fused)
 endif()
 # a prompt chunk's products against FP8 E4M3 weights on the FP8 tensor cores (W8A8)
+# sm_86: the block-scaled FP8 TMA GEMM does not exist; the target carries no code there (nothing on the sm_86 path calls it)
+if(BASALT_CUDA_CC GREATER_EQUAL 120)
 add_library(prefill_fp8 STATIC src/prefill/fp8_gemm.cu)
+else()
+add_library(prefill_fp8 STATIC src/prefill/sm86_unavailable.cpp)   # no sm_86 kernels: see this file
+endif()
 set_target_properties(prefill_fp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # the block-scaled mma
 target_include_directories(prefill_fp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_fp8 PUBLIC core ${_gpu_runtime_target})
@@ -2612,12 +2617,17 @@ if(BUILD_TESTING)
   set_tests_properties(bf16_chunk_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 # NInfer's row-scaled E4M3 W8A8 GEMM (the block-scaled FP8 mma needs the a-variant of the architecture); its device
-# templates are include/basalt/kernels/fp8_tma/*.cuh
+# templates are include/basalt/kernels/fp8_tma/*.cuh.  Below compute capability 12.0 (Ampere / sm_86) there is no FP8
+# tensor core: the entry points refuse at run time (src/kernels/cuda/fp8_gemm_sm86.cu) and the TMA templates never build.
+if(BASALT_CUDA_CC GREATER_EQUAL 120)
 add_library(fp8_tma STATIC src/kernels/cuda/fp8_gemm.cu)
+else()
+add_library(fp8_tma STATIC src/kernels/cuda/fp8_gemm_sm86.cu)
+endif()
 set_target_properties(fp8_tma PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(fp8_tma PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(fp8_tma PUBLIC ${_gpu_runtime_target})
-if(BUILD_TESTING)
+if(BUILD_TESTING AND BASALT_CUDA_CC GREATER_EQUAL 120)
   # the plain product at the hyper-connection down shape against a CPU product, the same bits at every call length;
   # --bench for us a call, --tiers for tile schedules through the same launcher
   add_executable(fp8_a8_gemm_test tests/kernels/fp8_a8_gemm_test.cu)
@@ -2627,16 +2637,31 @@ if(BUILD_TESTING)
   set_tests_properties(fp8_a8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 # a decode window's products against FP8 and NVFP4 matrices (the NVFP4 codes convert with sm_120a instructions)
+# sm_86 has neither an FP8 tensor core nor NVFP4: the entry points refuse (window_gemm_sm86.cu).
+if(BASALT_CUDA_CC GREATER_EQUAL 120)
 add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/window_gemm_f8.cu
                                src/kernels/cuda/window_gemm_nvfp4.cu)
+else()
+add_library(window_gemm STATIC src/kernels/cuda/window_gemm_sm86.cu)
+endif()
 set_target_properties(window_gemm PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(window_gemm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(window_gemm PUBLIC core ${_gpu_runtime_target})
+# sm_86: NVFP4 block-scaled tensor cores do not exist; no code in the target there
+if(BASALT_CUDA_CC GREATER_EQUAL 120)
 add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu src/prefill/fp4_dense.cu)
+else()
+add_library(prefill_fp4 STATIC src/prefill/moe_fp4_sm86.cpp)   # sized, refused: see this file
+endif()
 set_target_properties(prefill_fp4 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_fp4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_fp4 PUBLIC mmq ${_gpu_runtime_target})
+# sm_86: MXFP8 block-scaled tensor cores do not exist; no code in the target there
+if(BASALT_CUDA_CC GREATER_EQUAL 120)
 add_library(prefill_mxfp8 STATIC src/prefill/moe_mxfp8.cu)
+else()
+add_library(prefill_mxfp8 STATIC src/prefill/sm86_unavailable.cpp)   # no sm_86 kernels: see this file
+endif()
 set_target_properties(prefill_mxfp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_mxfp8 PUBLIC core ${_gpu_runtime_target})
@@ -2647,10 +2672,15 @@ if(BUILD_TESTING)
   set_tests_properties(moe_mxfp8_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 # a prompt chunk's products against int8 planes (per-128 block scales) on the int8 tensor cores (W8A8)
+# sm_86 has the int8 tensor cores but no TMA: i8_gemm_sm86.cu runs the same contract through cuBLAS + dp4a (see its head).
+if(BASALT_CUDA_CC GREATER_EQUAL 120)
 add_library(prefill_i8 STATIC src/prefill/i8_gemm.cu)
+else()
+add_library(prefill_i8 STATIC src/prefill/i8_gemm_sm86.cu)
+endif()
 set_target_properties(prefill_i8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_i8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(prefill_i8 PUBLIC core ${_gpu_runtime_target})
+target_link_libraries(prefill_i8 PUBLIC core ${_gpu_blas_target} ${_gpu_runtime_target})
 if(BUILD_TESTING)
   # the epilogues bit for bit: BF16 is Store's value rounded, Add adds it, on every path
   add_executable(i8_gemm_epilogue_test tests/kernels/i8_gemm_epilogue_test.cpp)
@@ -2658,7 +2688,12 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME i8_gemm_epilogue_test COMMAND i8_gemm_epilogue_test)
   set_tests_properties(i8_gemm_epilogue_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
+# sm_86: the Q8 TMA GEMM does not exist; no code in the target there
+if(BASALT_CUDA_CC GREATER_EQUAL 120)
 add_library(prefill_q8 STATIC src/prefill/q8_gemm.cu)
+else()
+add_library(prefill_q8 STATIC src/prefill/sm86_unavailable.cpp)   # no sm_86 kernels: see this file
+endif()
 set_target_properties(prefill_q8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_q8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_q8 PUBLIC core ${_gpu_runtime_target})

@@ -91,6 +91,9 @@ __host__ __device__ constexpr int log2_of(int p) { return p <= 1 ? 0 : 1 + log2_
 // partials in the cluster's shared memory, scaling each stream's by its rsqrt.  So each CTA moves one stream's
 // activations once, and nothing goes through global memory or atomics.  A thread takes 4-column slices, consecutive
 // threads consecutive slices (every load coalesced).  Cluster 0 writes rs.
+// sm_86 has no thread-block clusters (and no distributed shared memory), so the down read exists only from sm_90; the
+// entry point below returns false there and gr_read takes its MMVF path instead.
+#if BASALT_CUDA_CC >= 90
 template <int TT>
 __device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
     namespace cg = cooperative_groups;
@@ -195,6 +198,7 @@ template <int TT>
 __global__ void __cluster_dims__(MAX_HC, 1, 1) __launch_bounds__(DOWN_THREADS) hc8_down_kernel(Hc8Gr p) {
     hc8_down<TT>(p, blockIdx.x, blockIdx.y);
 }
+#endif   // BASALT_CUDA_CC >= 90
 
 // One warp per output column d: the hc rows c*n + d as 16-byte chunks spread over the lanes, loaded before lo is staged in
 // shared memory; a lane reads its chunk's lo values in a rotated order so the lanes of a phase hit distinct banks.  Then
@@ -311,6 +315,11 @@ __global__ void __launch_bounds__(UP_THREADS) hc8_up_kernel(Hc8Gr p) { hc8_up<TT
 }  // namespace
 
 bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t hc, void* stream) {
+#if BASALT_CUDA_CC < 90
+    // the down read is one cluster of CTAs sharing partial sums through distributed shared memory: no clusters on sm_86
+    (void) a; (void) n_tok; (void) n_embd; (void) hc; (void) stream;
+    return false;
+#else
     if (!hc8_enabled() || n_tok < 1 || a == nullptr) return false;
     Hc8View vd, vu, vi;
     if (!hc8_view(a[0].w_down, vd)) return false;
@@ -378,6 +387,7 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
         std::exit(1);
     }
     return true;
+#endif   // BASALT_CUDA_CC >= 90
 }
 
 }  // namespace basalt::kernels

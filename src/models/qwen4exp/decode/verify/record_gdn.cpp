@@ -90,8 +90,16 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     const int gdnf = ((!v_.batch_rec_ || pair_ok) && dec_gdn_rec_supported((int) N) && (v_.batch_rec_ || n <= kVerifySegMaxT))
                          ? dec_gdnf_mode() : 0;
     auto rec = [&](const DecRecArgs& ra) {
+#if BASALT_CUDA_CC < 900
+        // dec_gdn_rec_seg is one cluster launch (no clusters on sm_86): its three-launch split form,
+        // dec_gdn_rec_seg_split, is the same bits but needs the window's gates first.  This lambda has no gate buffer, so
+        // the plain kernel runs here; the verify window is at most kVerifySegMaxT (8) rows, within dec_gdn_rec's limit.
+        (void) v_.segb_;
+        dec_gdn_rec(ra, n, cs);
+#else
         if (v_.batch_rec_) dec_gdn_rec_seg(ra, v_.segb_, (size_t) gi * gdn_floats, n, std::min(n, kVerifySegMaxT), cs);
         else dec_gdn_rec(ra, n, cs);
+#endif
     };
     const bool gdnf_fork = gdnf >= 2 && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr;
     auto gdnf_z_side = [&] {
@@ -119,6 +127,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data;
         ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
+        ra.o = v_.y_;   // sm_86: dec_gdn_rec's split form needs a raw-output buffer (the sm_90 kernel ignores it)
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
         ra.early_trigger = pdl;   // PDL2: the out projection stages its weights
         {

@@ -859,8 +859,41 @@ template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kerne
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
 #if BASALT_CUDA_CC < 900
     // No thread-block clusters below sm_90, so rec_kernel / rec_tree32_kernel do not exist: the split kernel is the
-    // same recurrence over plain blocks and the same bits (gdn_window.hpp).
-    dec_gdn_rec_split(a, n_tok, stream);
+    // same recurrence over plain blocks and the same bits (gdn_window.hpp), then dec_gdn_rec_norm applies the gated
+    // norm - the two launches dec_gdn_rec_split documents.  The split kernel writes its raw output to a.o, so a caller
+    // that passed none (its rows go through the norm into a.yq / a.y) gets a scratch buffer here.
+    if (n_tok < 1 || n_tok > kDecMaxT || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
+        mapped_heads(a) < 1) {
+        basalt::log::error("basalt", "dec_gdn_rec: invalid arguments (tokens %d, n_embd %d, h_k %d, h_v %d, mapped %d)",
+                           n_tok, a.n_embd, a.h_k, a.h_v, mapped_heads(a));
+        std::exit(1);
+    }
+    DecRecArgs a2 = a;
+    if (a2.o == nullptr) {
+        constexpr int kMaxDevices = 16;
+        static float* buf[kMaxDevices] = {};
+        static size_t cap[kMaxDevices] = {};
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) {
+            basalt::log::error("basalt", "dec_gdn_rec: no device for the raw-output scratch");
+            std::exit(1);
+        }
+        const size_t need = (size_t) n_tok * (size_t) mapped_heads(a) * (size_t) S;
+        if (cap[dev] < need) {
+            if (buf[dev] != nullptr) cudaFree(buf[dev]);
+            buf[dev] = nullptr;
+            cap[dev] = 0;
+            if (cudaMalloc((void**) &buf[dev], need * sizeof(float)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                basalt::log::error("basalt", "dec_gdn_rec: no VRAM for the raw-output scratch");
+                std::exit(1);
+            }
+            cap[dev] = need;
+        }
+        a2.o = buf[dev];
+    }
+    dec_gdn_rec_split(a2, n_tok, stream);
+    dec_gdn_rec_norm(a2, n_tok, stream);
 #else
     const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
     if (n_tok < 1 || (n_tok > kDecMaxT && !wide_dense) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
@@ -949,7 +982,9 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
     if (n_tok < 1 || n_tok > kDecMaxT || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || !a.o ||
         mapped_heads(a) < 1) {
-        basalt::log::error("basalt", "dec_gdn_rec_split: invalid arguments");
+        basalt::log::error("basalt",
+                           "dec_gdn_rec_split: invalid arguments (tokens %d, n_embd %d, h_k %d, h_v %d, o %d, mapped %d)",
+                           n_tok, a.n_embd, a.h_k, a.h_v, a.o != nullptr ? 1 : 0, mapped_heads(a));
         std::exit(1);
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);

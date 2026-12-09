@@ -106,3 +106,75 @@ equivalent, and the sm_86 build must not build those libraries at all.
   are written down rather than papered over.
 - The FP4 / block-scaled mma path is not ported and is not claimed to work.
 - Nothing was pushed to jesdga95/basalt; `ampere-3090` was not touched.
+
+## 5. Complete build (this pass)
+
+`cmake --build build-mainline -j 8` now runs to the end: `EXIT=0`, every target links, `bin/basalt.exe` is produced.
+The four original failures and every later one came from one family - sm_90/sm_120-only instructions in TUs that are
+built for sm_86. Each is handled by selecting an existing non-FP8/non-TMA path or by a documented refusal, never by an
+emulation that would return different bits.
+
+### Kernel paths chosen for sm_86 (behind `BASALT_CUDA_CC`, `src/models/qwen4exp/qwen4exp.cmake`, `CMakeLists.txt`)
+
+- `model_qwen4exp_hc_fp8_mix` -> `hc_fp8_mix_sm86.cu`. Register is a no-op and `hc_fp8_mix_has()` is false, so every
+  caller (`gr.cu:80`, `fused_gr.cu:68`, `hc_fused.cu:2128`, `prefill/draft_kv.cpp:51`) takes the BF16 / int8-row read.
+  A pack whose hyper-connection matrices exist only as FP8 rows stops at the loader's own check.
+- `model_qwen4exp_prompt_attn` -> `qsa_prompt_attn_sm86.cu`. Both entry points return false, the documented signal in
+  `qsa_prompt_attn.hpp`; `prefill/qsa.cpp:262-283` then runs `qsa_prompt_attn_union` / `_union_bf16` and, failing that,
+  `qsa_decode_attn_batch` 32 queries at a time.
+- `fp8_tma` -> `fp8_gemm_sm86.cu`: all six `kernels::fp8_a8_*` entry points log and `abort()` (no FP8 tensor core).
+- `prefill_i8` -> `i8_gemm_sm86.cu`: same public contract, two routes. `<= kGemvMaxT` tokens use the original
+  warp-per-row dp4a kernel (incl. `row_ids`); more tokens use cuBLAS `CUBLAS_COMPUTE_32I` (exact int32, so order-free)
+  plus an epilogue kernel that applies `(float)sum * s_token * s_row` in that order - `i8_value`'s two roundings. Bits
+  therefore match `i8_gemm.cu`'s contract at any token count.
+- `window_gemm` -> `window_gemm_sm86.cu`: `act_bytes`/`plan_device`/`workspace_need` answered, products `abort()`.
+- `prefill_fp4` -> `moe_fp4_sm86.cpp`: sizing helpers keep their arithmetic, `tma_fits()==false`,
+  `run_batch`/`run_group` refuse. `quantize_tokens*` are no-ops with one warning (their planes are only read by the
+  refused products).
+- `prefill_fp8`, `prefill_mxfp8`, `prefill_q8` -> empty TU (`sm86_unavailable.cpp`): no sm_86 caller needs their symbols.
+- `prefill/kernels_body.inc`: the E4M3 `uq_mma` overload is compiled to nothing below 89; `gr_up_mix_f8` and
+  `hc_read_f8` refuse at run time (an FP8 pack cannot run here).
+- `hc8_gr.cu`: the down read is a 4-CTA cluster, so it is compiled out and `hc8_gr_read_multi` returns false on sm_86
+  (`gr.cu` then takes its MMVF path). `hc_fused.cu`'s TMA/mbarrier primitives compile to nothing and
+  `hc_fused_supported()` requires compute capability 9.0, so the unfused kernels run (the server log confirms
+  "mid_chain: device not covered ... the unfused kernels run").
+- `mmq_common.cuh:28`: the `__CUDA_ARCH__ < 890` `#error` is now `< 860`; the MMQ kernels are dp4a / int8-mma code
+  that sm_86 runs.
+- `verify_kernels.cu:495`, `attn_chain_kernel.cuh` (`pf_l2`, `bulk_w2s`, `pfence`, `hop_copy`), `attn_chain_bound.cuh`
+  (`mkb_try`): the sm_90-only asm guarded; prefetches become no-ops (cache hints), barriers report arrived (their
+  kernels are not launched below 9.0).
+- `cmake/check_kernel_stack.cmake`: an archive with no CUDA objects no longer fails the stack-size codegen.
+
+### GDN recurrence on sm_86 (the runtime work)
+
+- `gdn_window.cu` `dec_gdn_rec` (sm_86 branch) now runs `dec_gdn_rec_split` **and** `dec_gdn_rec_norm` - the two
+  launches the header documents; the previous pass called the split alone, which would have left `yq` unwritten. It
+  validates its arguments and supplies a per-device raw-output scratch only if the caller passed none.
+- `record_gdn.cpp`: `dec_gdn_rec_seg` is one cluster launch, so the verify lambda calls `dec_gdn_rec` there; the caller
+  that passes no `a.o` now passes `v_.y_` so the split form has its raw-output buffer.
+
+## 6. What runs on the hardware (measured)
+
+Server: `bin/basalt.exe serve` on 127.0.0.1:8090, `Qwen3.8-FN-UD-IQ4_XS.basalt`, `gpu 0,1`, `gpu-mode split`,
+ctx 262144, kv int8, spec 0. The shipping server on :8088 was told to unload and then stopped to free the cards.
+
+- Weights load: `loaded 59.9 GiB 50.2s cuda0=21.7GiB cuda1=21.9GiB ram=16.3GiB`; `weights loaded, ctx=262144`.
+- `/health` -> `loaded:true`, `model:basalt-qwen3.8-fn-ud-iq4_xs`.
+- First completion **fails**: `verify batch: layer 0 never rang (unspecified launch failure)` on the first decode
+  window, with `spec: 0` as well as `spec: 8`. Prefill itself reported `pp=65/0c` before the engine aborted, so the
+  prompt path ran; the decode window faults in layer 0.
+- No benchmark numbers: `ab_bench.py` needs a working decode, so none were taken. The baselines (ampere-3090
+  535 prefill / 82.8 decode; Strata 1902 / 113.1) are untouched.
+
+Grade of the numbers above: measured (server log and `/health`). The decode fault is **unknown** in cause - not
+diagnosed past "unspecified launch failure at layer 0", and not claimed otherwise.
+
+## 7. What is still refused on sm_86, and why
+
+- NVFP4 experts (`prefill::fp4`), FP8 W8A8 (`kernels::fp8_a8_*`, `prefill::fp8`), MXFP8, the Q8 TMA GEMM, the decode
+  window products (`wgemm`), the FP8/block-scaled hyper-connection read, the v3 prompt attention: the instructions
+  (`mma ... .block_scale`, `.kind::mxf4nvf4`, `cvt.rn.f16x2.e2m1x2`, `cp.async.bulk.tensor`, `mbarrier.*`) do not
+  exist on sm_86. All refuse loudly or fall back to a documented alternative; none emulate.
+- Packs: the IQ4_XS pack runs; a pack whose dense / hyper-connection / expert matrices are FP8 or NVFP4 does not.
+- Numerics still differ from Blackwell in the places the previous pass recorded (dense_ops K-split, gdn_prompt's
+  serialised copies) and now also wherever the unfused mid-chain / GDN split path replaces a cluster kernel.

@@ -65,12 +65,24 @@ add_library(model_qwen4exp_kernels STATIC
 # convert with cvt.rn.f16x2.e2m1x2 (the pattern of the kernels_tile arch-specific target); model_qwen4exp_kernels
 # links it PUBLIC, so qsa_prompt_attn_parity and the engine still find it. It links kernels and kernels_cpu;
 # src is added to its includes for the shared fp4_cvt.cuh.
+# Below compute capability 12.0 those cvt forms (and NVFP4) do not exist: the entry points refuse and prefill/qsa.cpp
+# takes the union / decode kernels instead (qsa_prompt_attn_sm86.cu).
+if(BASALT_CUDA_CC GREATER_EQUAL 120)
 add_library(model_qwen4exp_prompt_attn STATIC src/models/qwen4exp/kernels/qsa_prompt_attn.cu)
+else()
+add_library(model_qwen4exp_prompt_attn STATIC src/models/qwen4exp/kernels/qsa_prompt_attn_sm86.cu)
+endif()
 set_target_properties(model_qwen4exp_prompt_attn PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(model_qwen4exp_prompt_attn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(model_qwen4exp_prompt_attn PUBLIC kernels kernels_cpu)
 # the 2048-wide hyper-connection read as NInfer's FP8 mix chain (FP8 block-scaled mma: the a-variant)
+# sm_86 has no block-scaled FP8 mma: the cache reports "no FP8 copy" and the BF16 / int8-row read runs instead
+# (hc_fp8_mix_sm86.cu).
+if(BASALT_CUDA_CC GREATER_EQUAL 120)
 add_library(model_qwen4exp_hc_fp8_mix STATIC src/models/qwen4exp/kernels/hc_fp8_mix.cu)
+else()
+add_library(model_qwen4exp_hc_fp8_mix STATIC src/models/qwen4exp/kernels/hc_fp8_mix_sm86.cu)
+endif()
 set_target_properties(model_qwen4exp_hc_fp8_mix PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(model_qwen4exp_hc_fp8_mix PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model_qwen4exp_hc_fp8_mix PUBLIC fp8_tma $<LINK_ONLY:kernels>)   # native_quantize_q8_1 (not its compile flags)

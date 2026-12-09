@@ -25,8 +25,10 @@
 #define GGML_COMMON_IMPL_CUDA
 #include "basalt/ggml/ggml_common.h"
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
-#error "the MMQ kernels are built for compute capability 8.9 (an Ada peer) and 12.0 only"
+// The MMQ kernels are ggml-cuda's dp4a / int8-row kernels: their instruction set is sm_80's (dp4a, cp.async, the
+// m16n8k32 int8 mma), so sm_86 builds them too.  (This gate used to say 8.9/12.0 only.)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 860
+#error "the MMQ kernels are built for compute capability 8.6 (Ampere), 8.9 (an Ada peer) and 12.0"
 #endif
 
 #define WARP_SIZE 32
