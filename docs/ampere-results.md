@@ -140,3 +140,36 @@ path and one that forces the cluster top-k, and see which removes the fault.
 Until then the running choice is **262144**, which is stable at 8547 prefill / 254.8
 decode. A larger context is reachable today only with `spec 0`, which costs decode
 (47 tok/s measured at 332k) - not a trade worth making.
+
+### Follow-up: reading the layer numbers, and one lead ruled out by measurement
+
+Two corrections worth keeping, both from reading the code against the measurements.
+
+**The layer number in the message is the first ring that did not arrive, not the faulting
+kernel.** The CPU spins on a per-layer counter and can already be past the layer that
+faulted, so the report is typically one or two layers late. QSA layers are `layer % 4 == 3`
+(`include/basalt/models/qwen4exp/decode/layout.hpp:30,84`), so the observed reports at
+layers 21 and 33 are exactly +2 above QSA layers 19 and 31: the fault is most likely in a
+**QSA layer**, not in the GDN layer the message names.
+
+**A clean negative on the power-of-two hypothesis.** There is no buffer or index in the
+decode QSA chain sized or masked at 2^18. `idx_block = 4`, `kTopkMaxCells = 32768`
+(`kernels/qsa.hpp:279`), and both 262144 and 393216 are already past the register top-k
+kernel's 33,792-block cover, so both contexts take the same `block_topk_wide_kernel`
+(`kernels/qsa_select.cu:1382-1398`, `:579`) with `per` 65 vs 97 - no fixed bound crossed.
+The only 262144 cap in the tree is the **DMTP drafter**, clamped at
+`min(max_context, 262144)` (`load/weights.cpp:68-77`, `load/sessions.cpp:505`); its rings
+wrap modularly (`kernels/cuda/dense_ops.cu:612`), so past that cap it drafts badly rather
+than faulting - and DMTP is disabled under a layer split anyway, which is what this box
+runs.
+
+**The elastic-KV page-backing lead does not survive the test.** The suggestion was that a
+page selected but never backed reads unmapped VRAM. The `spec 0` arm above reads exactly
+the same KV pages for the same 332,713-token prompt and completes, so the KV backing is
+sound at this context. That leaves the verify window's own rows as the lead: the fault
+needs `spec > 0`, a context above 262144, and it lands in a QSA layer.
+
+The next experiment is therefore cheap and decisive: at 393216 with `spec 8`, send a
+*short* prompt. If it faults, something is sized from `max-context` and the search is in
+the window's allocation; if it survives, the fault needs attention depth past 262144 and
+the search is in the QSA verify kernel at that depth.
