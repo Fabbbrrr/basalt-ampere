@@ -49,3 +49,37 @@ Decode at spec 8 varies with draft acceptance on the generated text: 62% accepta
 - `$env:` and quoted globs do not survive bash -> ssh -> PowerShell (cost two failed downloads).
 - GPUs sit on PCIe Gen4 **x4**: harmless at decode (35 MB/s observed, pcie=0.0%), but it caps load and
   RAM-tier streaming near 6.5 GB/s.
+
+## 2026-12-09 — uncensored pack, and why the drafter is not optional
+
+A third pack was built for this box: **Qwen4-35B-A3B abliterated, UD-Q4_K_XL**
+(`SC117/Qwen4-35B-A3B-abliterated-UD-GGUF`), converted with the current converter and
+`--sections-from` the original Qwen4 pack so it inherited `mtp/dense`, `mtp/experts` and
+`mtp/draft_vocab`. 18 sections, 35.455 GiB, `block_count` still 40, sha256 verified
+before and after the move to the model disk.
+
+| model (262144 ctx, ~100k prompt) | spec | prefill tok/s | decode tok/s | acceptance |
+|---|---|---|---|---|
+| **Qwen4 abliterated Q4_K_XL** | 8 | **8547** | **254.8** | 81% (dl 4.9) |
+| Qwen4 base Q4_K_XL | 8 | 8598 | 157.8-242.6 | 62-77% |
+| Qwen4 base Q4_K_XL | 0 | 9180 | 98.4 | - |
+| Qwen3.8-FN IQ4_XS | 8 | 2269 | 125.9 | 70-78% |
+| Qwen3.8-FN IQ4_XS | 0 | 2758 | 61.6 | - |
+
+Two findings worth keeping:
+
+1. **A pack without an `mtp` section is a downgrade, not a variant.** The same weights
+   at `spec 0` decode at roughly half the rate (98.4 vs 254.8 on this model, 61.6 vs
+   125.9 on Qwen3.8). When converting a new quant of an existing base, always pass
+   `--sections-from` a pack that already carries the drafter, and check `acc=` in the
+   serve log afterwards - `acc=0%` means the drafter is dead, not that the model is slow.
+2. **Acceptance is a property of the weights, not a fixed number.** The abliterated pack
+   accepts 73-81% on prose but 53-55% on a short factual reply, which moves decode
+   between ~130 and ~255 tok/s. Quote the acceptance figure with any decode number.
+
+## Running mode used here
+
+The server runs `--lan-only` (the fork's trusted-LAN mode: every interface, no API key,
+an explicit LAN-only log line instead of the unauthenticated warning) on port 8080,
+`spec 8`, int8 KV, 262144 context, one slot, `ple-io ram`, resident budget 24 GiB.
+The host's local-ai manager owns it as a first-class backend and starts it at logon.
