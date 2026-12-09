@@ -242,3 +242,93 @@ as expected with dense_tc, hc_fused and mid_chain all on unfused fallbacks.
 
 Grade: the decode fault is **measured and fixed** (sanitizer trace, kernel, line, before/after run). The prompt hang
 is **measured, not diagnosed**.
+
+## 10. The batched-prompt wedge: a warp barrier inside one thread (fixed, this pass)
+
+The 578-token prompt that pinned GPU 0 at 100% and tripped the stall guard is fixed, and a 100 592-token
+prompt now prefills to the end.
+
+**Where it hung.** `basalt-bench -p 578 --gpu 0,1 --gpu-mode split --spec 0` reproduced it every time
+(`reading the prompt (batched): layer 0`). Probes around each stage of `prefill/gdn.cpp`
+(`Prefill::Run::Chunk::gdn`) settled the bisect in one run:
+
+```
+gdn begin / qkv-z proj / a-b proj / gates / gdn_prepare  done (T=87 chunks=6)
+(no gdn_chunk line; stall guard fires)
+```
+
+So the layer-0 GDN layer was the wedge, and inside it `gdn_prepare_kernel` completed while
+`gdn_chunk_kernel` never returned. It is a deadlock, not a slow kernel: the SMs spin at 100% and nothing
+the host launches afterwards can run. Short prompts missed it because the engine reads anything up to
+about 70 tokens through the batch-window path (`batch windows: 2 rows`) and never enters the prompt
+chunk pipeline; the shortest failing prompt is 87 tokens (`-p 64`), and forcing `--prefill 64` (T=64,
+4 chunks) still hung, so it was not the stage ring wrapping.
+
+**Root cause, `src/kernels/cuda/gdn_prompt.cu:505-518`.** The sm_86 branch of the mbarrier setup was:
+
+```cpp
+if (threadIdx.x == 0) {
+    for (int i = 0; i < ST; ++i) { mbar_init(&sm.full[i], 32); mbar_init(&sm.empty[i], NC); }
+#if BASALT_CUDA_CC >= 900
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#else
+    __syncwarp();          // <-- here
+#endif
+}
+__syncthreads();
+```
+
+`__syncwarp()` with its default mask is `__syncwarp(0xffffffff)`: it waits for **all 32 lanes** of the
+calling warp. Only lane 0 enters that block, so warp 0 spun there forever and never reached
+`__syncthreads()`; the CTA never started, its consumer warps never arrived on `sm.full[]`, and the host
+blocked on the stream. `fence.mbarrier_init` is a Hopper instruction, but the sm_86 path needs no fence
+at all - the `__syncthreads()` two lines below already orders thread 0's init against every thread's
+first mbarrier op (that is the documented Ampere pattern). Fix: drop the `else` branch and say why in
+the comment. `gdn_prompt.cu:509-518`.
+
+**Second, conservative guard (`gdn_prompt.cu:320-326`).** `mbar_arrive_cp_async` was rewritten below
+sm_90 as `cp.async.commit_group; cp.async.wait_group 0; mbarrier.arrive`, which drains every stage's
+copies before the arrival and collapses the four-stage ring to one copy in flight. `cp.async.mbarrier.arrive.noinc`
+is sm_80+, and this tree already used it on Ampere. Restored: the async engine performs the arrival when
+the thread's prior copies complete, so the ring pipelines again. Measured effect on its own is inside the
+prefill numbers below; it never caused the hang (the T=64 run hung with it too).
+
+**What the guards around it got right.** `mbarrier.try_wait` (`gdn_prompt.cu:292`), `mbarrier.try_wait`
+in `attn_chain_bound.cuh:16`, `cp.async.bulk`/`cp.async.bulk.prefetch` (`attn_chain_kernel.cuh:95-160`),
+the cluster init fence, and `griddepcontrol` are genuinely sm_90. The `attn_chain` prefetch no-ops are
+cache hints and harmless, and its "barriers report arrived" is safe only because `mid_chain` is not
+launched below 9.0 - the log says so every start (`mid_chain: device not covered (82 SMs, 101376 B optin
+smem; need 16, 101376)`). If that ever changes, `bulk_w2s` on sm_86 is a no-op that would hang every
+consumer waiting on its transaction bytes.
+
+**Proof.** `basalt-bench -p 578 ... --spec 0`: `run 1 pp578 616 tokens, 93 t/s engine`. ab_bench against
+`basalt serve` (127.0.0.1:8090, `basalt-qwen3.8-fn-ud-iq4_xs`, gpu 0,1 **split**, ctx 262144, int8 KV,
+spec 0, `--resident-budget-gib 12 --ram-guard-gib 1`):
+
+| label | prompt tokens | prefill tok/s | decode tok/s (stream) | key found | wall |
+|---|---|--:|--:|--:|--:|
+| mainline-sm86 | 100 592 | **435.2** | **57.3** (57.47) | yes | 311.6 s |
+| warmup (2 182 tok) | 2 182 | 78.6 | 4.0 | - | 61.5 s |
+
+`key_found: true` is the proof the whole 100k context was read (the archive key sits at ~60% depth).
+The warmup's 4.0 tok/s decode is the first request after load, when the expert tier is still paged in
+from the SSD; the engine log shows the prefill climbing 158 -> 435 t/s as the file tier warms.
+
+**Against the baselines** (ampere-3090 535 prefill / 82.8 decode, Strata 1902 / 113.1): this port is
+**19% slower on prefill and 31% slower on decode at 100k**. The gap is not the wedge. It is the sm_86
+fallbacks still in force - `dense_tc` on `native_mmvq` for every dense projection, `hc_fused` unfused,
+`mid_chain` unfused - plus a 12 GiB RAM expert tier on a 48 GiB box, so during the 100k read free RAM fell
+to 8.8 GiB and part of the decode streamed from the SSD. Prefill at 262 144 context on this branch also
+carries the full 4.2+3.1 GiB elastic KV.
+
+**Still open on sm_86.** `dense_tc` is gated wholesale by `kDenseTcOn` (`dense_tc.cu:1529`), but only its
+TMA variants are sm_90; the `dense_tc_block` path uses `cp.async.cg` + `mma.sync.m16n8k32.s8` and would run
+on a 3090 inside the 99 KiB smem cap. Splitting that guard (TMA on sm_90, the cp.async block path on
+sm_86) is the next decode/prefill win and is not done here. NVFP4/FP8/MXFP8/Q8-TMA products, the QSA v3
+prompt attention and the window-gemm products still refuse or fall back, as listed in section 7.
+Upstream's stated support boundary is sm_120 on the main card (open issue #1947), so this branch is
+deliberately outside it.
+
+Grade: the deadlock is **measured** (probe timeline, `gdn_prompt.cu:505-518`, before/after runs); the fix
+is **measured** (578-token prompt completes, 100 592-token prompt prefills with the key recovered); the
+benchmark numbers are **measured** on one run with one warmup, split mode, no peer duplication.
