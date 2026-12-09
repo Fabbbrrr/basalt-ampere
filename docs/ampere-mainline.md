@@ -178,3 +178,67 @@ diagnosed past "unspecified launch failure at layer 0", and not claimed otherwis
 - Packs: the IQ4_XS pack runs; a pack whose dense / hyper-connection / expert matrices are FP8 or NVFP4 does not.
 - Numerics still differ from Blackwell in the places the previous pass recorded (dense_ops K-split, gdn_prompt's
   serialised copies) and now also wherever the unfused mid-chain / GDN split path replaces a cluster kernel.
+
+## 8. The decode fault: dense_tc selected on sm_86 (fixed, this pass)
+
+The first decode window died with `verify batch: layer 0 never rang (unspecified launch failure)`. It was not a
+sm_86 kernel miscompiling: it was a Blackwell kernel being *selected* on the 3090 and doing what its stub says.
+
+**Where the fault was.** `compute-sanitizer --tool memcheck --target-processes all --launch-timeout 120` on a
+one-fixture run (`basalt-bench ... -t conv --spec 0 --gpu 0,1 --gpu-mode split`) reported 25,042 errors and every
+one of them is the same event:
+
+```
+========= Trace/breakpoint trap
+=========     at void basalt::kernels::<unnamed>::dense_tc_pair_kernel<(bool)1, (bool)1, (bool)0>(...)+0x20
+```
+
+One kernel, offset +0x20 (the first instruction): `src/models/qwen4exp/kernels/dense_tc.cu:1026`, the `__trap()`
+that stands in for a dense-TC kernel body when `__CUDA_ARCH__ < 900`. A trap surfaces to the host as
+`unspecified launch failure` on the next stream query, which is why the message named layer 0 and not this kernel.
+
+**Why it was selected.** `dense_tc_supported()` / `dense_tc_pair_supported()` (`dense_tc.cu:1525,1603`) only ever
+tested quant type, width and shared-memory fit. Upstream could get away with that: every card check went through
+`cuda_cc_is_ours()`, which was hard-wired to Blackwell. Once the build is for sm_86 that predicate is true on a 3090
+too, so the GDN qkv+z pair in `record_gdn.cpp:88,121` took `dense_tc_pair` and trapped. The reference ampere tree
+looked fine on this hardware only because it predates the check being loosened - its log is full of
+`fallback: dense_tc projection on native_mmvq`.
+
+**Fix.** `dense_tc.cu` now carries `constexpr bool kDenseTcOn = BASALT_CUDA_CC >= 900`; both support predicates answer
+no below sm_90 (so `dense_tc_layout` returns `none` and every caller takes its plain-projection fallback), and both
+entry points `dense_tc()` / `dense_tc_pair()` refuse with a logged error instead of launching a trap. Verified: the
+engine log now prints the same family of warnings as the reference tree,
+`verify: warning: fallback: dense_tc projection on native_mmvq (types 1 / 14)` and friends, and decode runs.
+
+**Proof of a sane completion.** `basalt-bench --model Qwen3.8-FN-UD-IQ4_XS.basalt --gpu 0,1 --gpu-mode split
+--spec 0 -t conv` completes: `run 1 conv 63.4 tok/s, 1170 tokens`. HTTP with `spec 8`, 262144 ctx, int8 KV:
+`/v1/chat/completions` returns ordinary prose and a full `usage` block.
+
+## 9. The next fault: the batched prompt path hangs at layer 0 (open)
+
+Decode works; long prompts do not. A 578-token prompt (`~/prefill_probe.py`) stalls with GPU 0 pinned at 100% and
+the server's own stall guard fires:
+
+```
+basalt serve: error: no progress for 60 s during a request (reading the prompt (batched):
+              layer 0 of the prompt chunk from token 0)
+```
+
+- Reproduced at `spec 0` and `spec 8`, same 262144/int8/split config, so it is not the drafter.
+- A 38-token prompt prefills fine in the same process (`prompt 38 tokens ... read in 990 ms`), so the short path
+  works and the batched chunk path is what wedges.
+- The stall report shows the host at layer step 1 and both cards' rings at 0 - nothing on the GPU side rang, while
+  the SM is busy, which reads as a spin on a wait no producer will satisfy. Prime suspect is the prompt attention
+  chain whose sm_90 asm was guarded earlier (`attn_chain_kernel.cuh`, `attn_chain_bound.cuh`: prefetches made
+  no-ops, "barriers report arrived"), i.e. a consumer that is still launched below 9.0 waiting on a producer that
+  is not. `gdn_prompt.cu`'s serialised copies (`cp.async.commit_group` + `wait_group 0`) are the second suspect.
+  Not diagnosed past that: it needs the same memcheck/racecheck treatment on the prompt chunk, with a hang rather
+  than a trap to find.
+
+**No benchmark.** `ab_bench.py` needs a 100k-token prefill, so none was taken on this branch; the baselines
+(ampere-3090 535 prefill / 82.8 decode, Strata 1902 / 113.1) still stand. The only measured number from this pass
+is decode on the short-prompt path: 63.4 tok/s, `spec 0`, split mode - below the 82.8 of the ampere-3090 tree,
+as expected with dense_tc, hc_fused and mid_chain all on unfused fallbacks.
+
+Grade: the decode fault is **measured and fixed** (sanitizer trace, kernel, line, before/after run). The prompt hang
+is **measured, not diagnosed**.

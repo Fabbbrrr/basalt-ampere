@@ -1522,7 +1522,14 @@ void launch_wide_one(const void* w, const void* x, float* y, int n_in, int n_out
 }  // namespace
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 
+// The dense TC kernels need the sm_90 tensor-core and bulk-copy instructions: below sm_90 their launch stubs are
+// compiled to __trap() (see dense_tc_kernel, dense_tc_pair_kernel, ...).  Every predicate here must answer no below
+// sm_90, or a caller selects a kernel that only traps on the card (CUDA reports it as an unspecified launch failure);
+// all callers have a plain-projection fallback (dense_proj, native_mmvq).
+constexpr bool kDenseTcOn = BASALT_CUDA_CC >= 900;
+
 bool dense_tc_supported(int t, int n_in) noexcept {
+    if (!kDenseTcOn) return false;
     return n_in > 0 && n_in % 512 == 0 &&
            (t == 12 || t == 13 || t == 14 || t == 23 || t == 21 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row);
 }
@@ -1580,6 +1587,10 @@ static void dense_tc_tile(int type, const void* w, const void* x, float* y, int 
 // A window of more columns than one mma takes runs in tiles of kMaxCols columns, each column its own dots (the weights
 // come from L2 after the first tile): a column's bits do not depend on its tile.
 void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
+    if (!kDenseTcOn) {   // sm_86: the kernels are compiled to __trap(); the callers' predicates route around this
+        basalt::log::error("basalt", "dense_tc: no tensor-core path below sm_90 (type %d n_in %d n_out %d)", type, n_in, n_out);
+        std::exit(1);
+    }
     // int8-row weights: every window width in dense_sk's tiles, so a row's bits do not depend on the window it is in
     if (type == kNativeI8Row && dense_sk_supported(n_in, ncols, n_out, 0, w, nullptr, x)) {
         dense_sk(w, y, n_out, nullptr, nullptr, 0, x, n_in, ncols, stream);
@@ -1601,6 +1612,7 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
 }
 
 bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
+    if (!kDenseTcOn) return false;
     auto ok = [&](int t) {
         return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row;
     };
@@ -1659,6 +1671,10 @@ static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, in
 
 void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
                    const void* x_q8_1, int n_in, int ncols, void* stream) {
+    if (!kDenseTcOn) {   // sm_86: the kernels are compiled to __trap(); the callers' predicates route around this
+        basalt::log::error("basalt", "dense_tc_pair: no tensor-core path below sm_90 (types %d/%d n_in %d)", t0, t1, n_in);
+        std::exit(1);
+    }
     if (t0 == kNativeI8Row && t1 == kNativeI8Row && dense_sk_supported(n_in, ncols, n_out0, n_out1, w0, w1, x_q8_1)) {
         dense_sk(w0, y0, n_out0, w1, y1, n_out1, x_q8_1, n_in, ncols, stream);
         return;
