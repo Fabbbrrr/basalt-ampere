@@ -46,7 +46,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         const uint64_t dense_in = files.dense.size();
         uint64_t dense_size = dense_in;
         std::vector<uint64_t> from;   // each tensor's offset in the file's dense section, before it is re-placed
-        const bool hc8_out = basalt::kernels::hc8_only() && !hc_fp8_loaded();
+        const bool hc8_out = basalt::kernels::hc8_only() && basalt::kernels::hc8_read_supported() && !hc_fp8_loaded();
         if (hc8_out) {   // the hyper-connection matrices as 8-bit copies only: out of the blob
             uint64_t kept = 0, staged = 0;
             for (Tensor& t : tensors_) {

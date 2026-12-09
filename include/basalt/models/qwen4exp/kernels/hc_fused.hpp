@@ -111,6 +111,9 @@ bool hc8_lookup(const void* w, const int8_t** q, const uint16_t** s, size_t* byt
 size_t hc8_bytes();
 /// The bf16 matrices are dropped from VRAM: the 8-bit copies are all there is.
 bool hc8_only();
+/// Whether this build can read those 8-bit copies (hc8_gr_read_multi; false below sm_90, whose read needs
+/// thread-block clusters). A loader must keep the bf16 matrices when it answers false.
+bool hc8_read_supported();
 /// Quantize the bf16 matrix staged at w (the caller frees it afterwards) and register the copy under the copy's own
 /// address, which stands for the matrix from then on: every reader resolves it with hc8_view.  nullptr: no VRAM.
 const void* hc8_adopt(const uint16_t* w, int rows, int cols);

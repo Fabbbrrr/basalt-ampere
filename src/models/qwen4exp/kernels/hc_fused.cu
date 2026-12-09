@@ -1858,6 +1858,14 @@ bool hc8_enabled() { return true; }
 
 bool hc8_only() { return true; }
 
+bool hc8_read_supported() {
+#if BASALT_CUDA_CC < 90
+    return false;   // hc8_gr_read_multi is a cluster read (hc8_gr.cu): Ampere has no clusters
+#else
+    return true;
+#endif
+}
+
 void hc8_prepare(const uint16_t* w, int rows, int cols) {
     if (w == nullptr || rows <= 0 || cols <= 0 || cols % G8 != 0) return;
     std::lock_guard<std::mutex> lk(g_hc8_mu);

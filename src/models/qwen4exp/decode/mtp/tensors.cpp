@@ -50,7 +50,7 @@ bool MtpDrafter::plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint6
         for (const auto& [name, c] : hc_fp8_all())
             if (name.rfind("mtp.", 0) == 0)
                 dense += (((uint64_t) c.rows * c.cols + 255) & ~255ull) + (((uint64_t) c.rows * 2 + 255) & ~255ull);
-    } else if (basalt::kernels::hc8_only()) {   // the dense blob without the matrices that are held as 8-bit copies only
+    } else if (basalt::kernels::hc8_only() && basalt::kernels::hc8_read_supported()) {   // the dense blob without the matrices that are held as 8-bit copies only
         std::vector<Tensor> tensors;
         if (!parse_index(files.index, tensors, err)) return false;
         uint64_t kept = 0;
