@@ -173,3 +173,45 @@ The next experiment is therefore cheap and decisive: at 393216 with `spec 8`, se
 *short* prompt. If it faults, something is sized from `max-context` and the search is in
 the window's allocation; if it survives, the fault needs attention depth past 262144 and
 the search is in the QSA verify kernel at that depth.
+
+### Correction: the fault needs int8 KV, not just spec - and q4_0 buys the context
+
+The isolation table above is true but incomplete: `spec 0` was not the only arm that
+survives. Reading the historical serve logs turned up a 393216 run that completed with
+the drafter on, and the difference was the KV type:
+
+| ctx | kv | spec | prompt | prefill | decode | acc | result |
+|---|---|---|---|---|---|---|---|
+| 393216 | int8 | 8 | 332,713 | 9257 | 33.9 (5 tok) | - | IMA, 3 of 3 |
+| 393216 | int8 | 0 | 332,713 | 9175 | 47.4 | - | completes |
+| **393216** | **q4_0** | **8** | **332,713** | **5956** | **109.3** | 35% | **completes** |
+| 393216 | q4_0 | 8 | 354,781 | 5871 | 150.3 | 66% | completes |
+| **524288** | **q4_0** | **8** | **368,753** | **5938** | **91.5** | 57% | **completes** |
+| 1048576 | q4_0 | 8 | ~900,000 | - | - | - | IMA at layer 37 |
+
+So the faulting combination is **int8 KV with `spec > 0` above 262144**, not speculation
+alone: q4_0 KV halves the arena (3.2 + 2.5 GiB at 393216 against 5.3 + 4.2) and the same
+prompt runs with the drafter intact. Everything still recalls the archive key
+(`hit=100%`), so the content is being read correctly in every arm.
+
+The ceiling is real though: 524288 works at a 368,753-token prompt, and 1048576 dies at
+layer 37 with a ~900,000-token prompt. The wall is somewhere between them and was not
+pinned down - 655360 and 786432 are untested.
+
+What this means in practice:
+
+| choice | context | prefill at that depth | decode at that depth |
+|---|---|---|---|
+| int8, 262144 (current default) | 262144 | 9673 at 217k | 104.5 at 217k |
+| q4_0, 393216 | 393216 | 5956 at 332k | 109.3 at 332k |
+| q4_0, 524288 | 524288 | 5938 at 368k | 91.5 at 368k |
+
+Decode at depth is not the penalty people expect - 90-110 tok/s holds at 330-370k depth
+either way, and the 262144 default falls to 104.5 by 217k on its own. What q4_0 costs is
+**prefill** (9,673 to ~5,950 at comparable depth) and KV precision (4-bit keys against
+8-bit). Note also that acceptance falls with depth in every configuration: 81% at 100k,
+22-57% at 217-370k.
+
+If a larger context is wanted, `q4_0` at 393216 or 524288 is the configuration that works
+today, at the cost of those 4-bit keys; int8 stays at 262144 until the verify window is
+fixed.
