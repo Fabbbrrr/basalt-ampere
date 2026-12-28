@@ -29,6 +29,12 @@ int main() {
     // no host reading: the runtime's own, at most the total
     check(integrated_free_bytes((size_t) gib(8), total, 0) == (size_t) gib(8), "no host reading keeps the runtime's");
     check(integrated_free_bytes((size_t) gib(200), total, 0) == total, "the runtime's reading at most the total");
+    // WDDM spendable cap (adopted from Nevern1y/Basalt-Ampere-Next): spendable = min(cuda free, DXGI local room, physical free)
+    check(gpu_budget_cap((size_t) gib(20), UINT64_MAX) == (uint64_t) gib(20), "no DXGI cap keeps cuda free");
+    check(gpu_budget_cap((size_t) gib(20), gib(5)) == (uint64_t) gib(5), "a lower DXGI local room caps spendable VRAM");
+    check(gpu_budget_cap((size_t) gib(5), gib(20)) == (uint64_t) gib(5), "a higher DXGI room never raises cuda free");
+    check(gpu_budget_cap((size_t) gib(5), gib(20), gib(3)) == (uint64_t) gib(3), "physical free lowers the cold placement ceiling");
+    check(gpu_budget_cap(0, UINT64_MAX) == 0, "no cuda free means no spendable room");
     std::printf("gpu_mem_info_test: %d checks passed\n", checks);
     return 0;
 }

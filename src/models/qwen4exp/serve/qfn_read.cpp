@@ -287,7 +287,7 @@ uint64_t QfnEngine::read_room_wanted(int64_t tokens) {
     const uint64_t need = want > 0 ? basalt::prefill::Prefill::bytes_needed(g, *p.ses, want) : 0;
     if (need == 0 || p.own_bytes >= need) return 0;
     size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+    if (basalt::core::gpu_spendable_mem_info(&free_b, &total_b) != cudaSuccess) {
         (void) cudaGetLastError();
         return 0;
     }
@@ -392,7 +392,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
             if (p.own != nullptr && p.own_bytes < need) free_own(p);
             if (p.own_bytes < need) {
                 void* ptr = nullptr;
-                mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
+                mem_read = basalt::core::gpu_spendable_mem_info(&free_b, &total_b) == cudaSuccess;
                 if (!mem_read) (void) cudaGetLastError();   // a refused read of the free memory: this code's own error
                 const bool room = mem_read && own_buffers_fit((uint64_t) free_b, own_floor, need);
                 bool kept = false;
@@ -437,7 +437,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
             }
             // the card has no room for the buffers, or their layout did not bind: the read lends cache slots below
             // the line below carries the sizes: a refused read of the free memory shows 0.00 and must leave no error
-            if (!mem_read && basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
+            if (!mem_read && basalt::core::gpu_spendable_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
             basalt::log::info("basalt batch", "a read lends cache slots for a part of "
                                  "%lld tokens (chunk %lld): its buffers need %.2f GiB, %.2f GiB is free and %.2f GiB "
                                  "of it stays free",

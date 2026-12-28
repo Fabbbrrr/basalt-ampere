@@ -223,7 +223,7 @@ int sessions(Context& context) {
             const int64_t hi = k == 0 ? split_at[0] : stages[k - 1]->le;
             const basalt::core::OnDevice on_k(dev);
             size_t fb = 0, tb = 0;
-            if (basalt::core::gpu_mem_info(&fb, &tb) != cudaSuccess) continue;
+            if (basalt::core::gpu_spendable_mem_info(&fb, &tb) != cudaSuccess) continue;
             const uint64_t solo_b = basalt::core::session_bytes(g, o.max_context, K, lo, hi);
             const uint64_t slot_b = basalt::core::slot_state_bytes(g, o.max_context, lo, hi);
             if (solo_b + slot_b > (uint64_t) fb) {
@@ -466,7 +466,7 @@ int sessions(Context& context) {
         std::string perr;
         size_t free_b = 0, total_b = 0;
         if (basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs), draft_geometry, mtp_load_u, perr) &&
-            mtp_load_u > 0 && basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess &&
+            mtp_load_u > 0 && basalt::core::gpu_spendable_mem_info(&free_b, &total_b) == cudaSuccess &&
             (uint64_t) free_b < mtp_load_u)
             basalt::log::warn("basalt generate", "the draft layer's load needs %lld MiB and %lld MiB is free on this "
                                  "card; a smaller --expert-cache or a larger --vram-reserve-mib leaves it room",

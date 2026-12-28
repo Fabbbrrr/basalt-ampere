@@ -39,7 +39,7 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
         bool fresh = sets < kSoloSets;
         if (fresh) {
             size_t fb = 0, tb = 0;
-            basalt::core::gpu_mem_info(&fb, &tb);
+            basalt::core::gpu_spendable_mem_info(&fb, &tb);
             const int64_t keep = sets == 0 ? (int64_t) vram_floor_mib() << 20
                                            : ((int64_t) o.vram_reserve_mib << 20) + o.first_request_bytes + kSoloSpareBytes;
             fresh = (kv_floor > 0 || (int64_t) fb >= keep + (int64_t) kSoloGraphBytes) && graph_room(kSoloGraphBytes, e);

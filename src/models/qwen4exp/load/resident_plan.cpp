@@ -1,4 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
@@ -106,6 +108,16 @@ int resident_plan(Context& context) {
                                   : basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 65536 : 16384;
     int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
     if (o.prefill_auto_fit && !o.resident_cpu_experts) auto_ceiling = 8192;
+    // WDDM desktop guard (adopted from Nevern1y/Basalt-Ampere-Next, 2026-12-28): on Windows a card of 12.8 GB or
+    // less shares its VRAM with the desktop.  An auto-selected prefill chunk is capped so the desktop keeps enough
+    // room to stay responsive; bigger cards (the 24 GB 3090s) are untouched.
+    if (o.prefill_auto && basalt::platform::kBoundHostRegistration) {
+        size_t wfb = 0, wtb = 0;
+        if (basalt::core::gpu_mem_info(&wfb, &wtb) == cudaSuccess && wtb > 0 && wtb <= (12800ull << 20)) {
+            const int64_t wddm_cap = o.prefill_auto_fit ? 4096 : std::min<int64_t>(4096, std::max<int64_t>(512, o.prefill_auto_max));
+            auto_ceiling = std::min<int64_t>(auto_ceiling, std::min<int64_t>(wddm_cap, o.max_context));
+        }
+    }
     // The peer tiers' fill (gpu-mode peer, the shared driver over TierPeers): 0, or the start's exit code.  With
     // --peer-exclusive it is done before the RAM complement, which then leaves the peers' experts out, so they are read
     // from the file here and held only on the peers.

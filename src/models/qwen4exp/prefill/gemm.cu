@@ -343,7 +343,7 @@ bool Gemm::prepare_handle(std::string& err) {
     // long one).  Warm a short and the long sizes a prompt chunk reaches; the long ones when the card has the room.
     const int64_t T16 = 256, N16 = 8192, K16 = 2048, E = basalt::kernels::ple_n_embd(), HD = basalt::kernels::ple_hc_dim();
     size_t free_b = 0, total_b = 0;
-    const bool have_mem = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
+    const bool have_mem = basalt::core::gpu_spendable_mem_info(&free_b, &total_b) == cudaSuccess;
     if (!have_mem) (void) cudaGetLastError();
     auto warm_need = [&](int64_t t) -> size_t {
         return (size_t) t * std::max(HD, E) * 4 + (size_t) t * std::max(K16, E) * 2 +
@@ -391,7 +391,7 @@ void Gemm::warm_ple_products(int64_t rows) {
     const int64_t E = basalt::kernels::ple_n_embd(), HD = basalt::kernels::ple_hc_dim();
     auto query_free = [](size_t& free_b) -> bool {
         size_t total_b = 0;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+        if (basalt::core::gpu_spendable_mem_info(&free_b, &total_b) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
@@ -404,7 +404,7 @@ void Gemm::warm_ple_products(int64_t rows) {
                 return;
             }
             size_t free_b = 0, total_b = 0;
-            if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess ||
+            if (basalt::core::gpu_spendable_mem_info(&free_b, &total_b) != cudaSuccess ||
                 !detail::ple_warm_fits(free_b, plan.need_bytes)) {
                 (void) cudaGetLastError();
                 return;

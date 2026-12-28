@@ -206,7 +206,7 @@ void QfnEngine::init_repro_stage_budgets() {
         if (!st.cache.segmented()) continue;
         const basalt::core::OnDevice on(st.dev);
         size_t free_b = 0, total_b = 0;
-        if (const cudaError_t status = basalt::core::gpu_mem_info(&free_b, &total_b); status != cudaSuccess) {
+        if (const cudaError_t status = basalt::core::gpu_spendable_mem_info(&free_b, &total_b); status != cudaSuccess) {
             (void) cudaGetLastError();
             basalt::log::warn("basalt serve", "reproducible elastic KV: CUDA%d: startup free VRAM query failed (%s), using live room",
                               st.dev, cudaGetErrorString(status));
@@ -224,7 +224,7 @@ void QfnEngine::init_repro_kv_budget() {
     if (!o.reproducible || kv_floor <= 0 || !xcache.segmented()) return;
     const basalt::core::OnDevice on_main(0);
     size_t free_b = 0, total_b = 0;
-    if (const cudaError_t status = basalt::core::gpu_mem_info(&free_b, &total_b); status != cudaSuccess) {
+    if (const cudaError_t status = basalt::core::gpu_spendable_mem_info(&free_b, &total_b); status != cudaSuccess) {
         (void) cudaGetLastError();
         basalt::log::warn("basalt serve", "reproducible elastic KV: startup free VRAM query failed (%s), using live room",
                           cudaGetErrorString(status));

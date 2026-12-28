@@ -144,7 +144,8 @@ void free_region(void* mapping_base, uint64_t mapping_bytes);
 /// beneath the driver's own refusal (`why` names where the figure comes from); false when it does not, and the driver's
 /// refusal is the limit.
 bool pin_budget(uint64_t& limit, std::string& why, const char* luid = nullptr,
-                uint32_t node_mask = 0, bool shared_mapping = false);
+                uint32_t node_mask = 0, bool shared_mapping = false, bool local = false,
+                uint64_t* current_usage = nullptr, uint64_t* segment_budget = nullptr);
 
 // Portable registrations consume each WDDM adapter's host-side non-local budget where it has one; an adapter with no
 // dedicated video memory has none, and there the driver's own refusal is the limit. Host VMM instead backs the

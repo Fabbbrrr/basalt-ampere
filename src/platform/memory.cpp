@@ -1365,7 +1365,8 @@ void free_region(void* p, uint64_t bytes) {
     VirtualFree(p, 0, MEM_RELEASE);
 }
 
-bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t node_mask, bool shared_mapping) {
+bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t node_mask, bool shared_mapping, bool local,
+                uint64_t* current_usage, uint64_t* segment_budget) {
     limit = 0;
     why.clear();
     if (!luid || !node_mask) return false;
@@ -1382,11 +1383,22 @@ bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t no
             for (UINT node = 0; node < 32; ++node) {
                 if (!(node_mask & (uint32_t(1) << node))) continue;
                 DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-                if (FAILED(budget_adapter->QueryVideoMemoryInfo(node, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info))) continue;
+                const auto segment = local ? DXGI_MEMORY_SEGMENT_GROUP_LOCAL : DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL;
+                if (FAILED(budget_adapter->QueryVideoMemoryInfo(node, segment, &info))) continue;
                 // An integrated adapter has no non-local segment: what it maps of the host's memory is local, so this
                 // budget bounds nothing and the driver's refusal is the limit.
                 if (info.Budget == 0) continue;
+                if (current_usage) *current_usage = info.CurrentUsage;
+                if (segment_budget) *segment_budget = info.Budget;
                 uint64_t budget = info.Budget;
+                if (local) {
+                    // The local segment's headroom: how much this process may still allocate on the card without
+                    // paging to shared system RAM (adopted from Nevern1y/Basalt-Ampere-Next: WDDM spendable VRAM).
+                    const uint64_t room = budget > info.CurrentUsage ? budget - info.CurrentUsage : 0;
+                    limit = found ? std::min(limit, room) : room;
+                    found = true;
+                    continue;
+                }
                 if (shared_mapping) {
                     // Multiple mapping consumers stay within the OS's reservable working-set allowance.
                     const uint64_t available = std::min<uint64_t>(info.AvailableForReservation, budget);
@@ -1651,7 +1663,7 @@ void free_region(void* p, uint64_t bytes) {
     munmap(p, bytes);
 }
 
-bool pin_budget(uint64_t&, std::string&, const char*, uint32_t, bool) { return false; }   // no OS-side budget below the driver's own limit
+bool pin_budget(uint64_t&, std::string&, const char*, uint32_t, bool, bool, uint64_t*, uint64_t*) { return false; }   // no OS-side budget below the driver's own limit
 #endif
 
 void* alloc_region(uint64_t bytes, RegionBacking& got, std::string& note, const std::string& shared_file,
