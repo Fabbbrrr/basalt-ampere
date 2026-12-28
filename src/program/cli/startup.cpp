@@ -184,8 +184,13 @@ std::optional<int> prepare_model_process(const CommonOptions& o) {
         usage();
         return 2;
     }
-    // a load that exhausts the RAM ends here instead of swapping the machine to a halt; stopped at READY
-    if (o.serve) basalt::platform::start_memory_watchdog(1ull << 30);
+    // a load that exhausts the RAM ends here instead of swapping the machine to a halt; stopped at READY.
+    // ampere-mainline: the watchdog only logs now - low host RAM never exits this engine (see memory.cpp).
+    if (o.serve) {
+        basalt::log::info("basalt", "low-RAM exit disabled (fork): the load watchdog warns only, and no request is "
+                                     "stopped or held for low RAM");
+        basalt::platform::start_memory_watchdog(1ull << 30);
+    }
     // the serve protocol's pipes carry bytes, so its newlines are the engine's own
     if (o.serve) basalt::platform::set_stdio_binary();
     return std::nullopt;

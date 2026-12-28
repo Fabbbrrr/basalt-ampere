@@ -494,6 +494,7 @@ struct MemoryWatchdog {
             stop = false;
         }
         thread = std::thread([this, floor_bytes] {
+            bool low = false;   // the crossing was logged; this watchdog never ends the process
             for (;;) {
                 {
                     std::lock_guard<std::mutex> lk(wait_mu);
@@ -502,17 +503,24 @@ struct MemoryWatchdog {
                 LoadMemorySample sample{floor_bytes};
                 const uint64_t avail = sample_available_memory(&sample);
                 if (avail > 0 && avail < floor_bytes) {
-                    const auto group = sample.group.string();
-                    const uint64_t reserve = ram_reserve();
-                    basalt::log::info("basalt", "RAM load check: %llu MiB available (%s%s%s), %llu MiB on host, "
-                                                "%llu MiB required, %llu MiB reserve",
-                                      (unsigned long long) (avail >> 20), sample.source, group.empty() ? "" : " at ",
-                                      group.c_str(), (unsigned long long) (sample.host_available >> 20),
-                                      (unsigned long long) (floor_bytes >> 20), (unsigned long long) (reserve >> 20));
-                    basalt::log::error("basalt", "%s",
-                                       ram_exhausted_message(avail, g_resident_mode.load(), g_resident_copy.load(),
-                                                             reserve).c_str());
-                    _exit(1);
+                    if (!low) {
+                        low = true;
+                        const auto group = sample.group.string();
+                        const uint64_t reserve = ram_reserve();
+                        basalt::log::info("basalt", "RAM load check: %llu MiB available (%s%s%s), %llu MiB on host, "
+                                                    "%llu MiB required, %llu MiB reserve",
+                                          (unsigned long long) (avail >> 20), sample.source, group.empty() ? "" : " at ",
+                                          group.c_str(), (unsigned long long) (sample.host_available >> 20),
+                                          (unsigned long long) (floor_bytes >> 20), (unsigned long long) (reserve >> 20));
+                        // The upstream watchdog called _exit(1) here. This fork only warns: low host RAM never ends
+                        // the engine (the OS decides what happens; the engine keeps loading).
+                        basalt::log::warn("basalt", "%s -- continuing, low-RAM exit disabled",
+                                          ram_exhausted_message(avail, g_resident_mode.load(), g_resident_copy.load(),
+                                                                reserve).c_str());
+                    }
+                } else if (low) {
+                    low = false;
+                    basalt::log::info("basalt", "RAM load: %llu MiB available again", (unsigned long long) (avail >> 20));
                 }
                 std::unique_lock<std::mutex> lk(wait_mu);
                 if (cv.wait_for(lk, std::chrono::milliseconds(100), [this] { return stop; })) return;

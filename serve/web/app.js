@@ -497,19 +497,41 @@ function drawSlots(all, allSeries, reqs, total) {
 }
 
 /* ---- Requests: queue and history | tokens per request | last and best, cache | totals ---- */
+// Two columns that answer one question per request: how big was its context, and how much of it did the KV
+// cache already hold. A request that reuses its prefix costs a fraction of the prefill of one read from
+// scratch, so a run of zeros in the second column is the server being asked to prefill the same text again.
+// The counts read short in the cell (71.5k, 1.2M); the exact figures, the share and the read are in the title.
+const CTX_TIP = "Prompt tokens this request carried, and how many the KV cache already held. The rest was read (prefilled).";
+// counts read short, so a nearly whole prefix prints the same string in both columns; the reused cell then
+// keeps one more digit, because that difference is the one the health of the server turns on
+const shortTwin = (n, twin) => {
+  const s = kn(n);
+  if (twin == null || s !== twin) return s;
+  return n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+};
+function ctxCols(r) {
+  const p = num(r.prompt) ? r.prompt : 0, u = num(r.reused) ? clamp(r.reused, 0, p || Infinity) : null;
+  if (!p) return `<td class="r dim">-</td><td class="r dim">-</td>`;
+  // a request still in flight has no cache figure yet: the engine reports it when the request ends
+  const read = u == null ? null : p - u, hit = u == null ? null : Math.round(u / p * 100);
+  const tip = `${fmt(p)} prompt tokens` + (u == null ? " · the cache share arrives when it finishes"
+    : ` · ${fmt(u)} already cached (${hit}%) · ${fmt(read)} read`);
+  return `<td class="r" title="${esc(tip)}">${kn(p)}</td>`
+    + `<td class="r${u ? "" : read ? " warn" : ""}" title="${esc(tip)}">${u == null ? "-" : u ? shortTwin(u, kn(p)) : "0"}</td>`;
+}
 function requestsPane(live, reqs, multi) {
   const rows = [];
   if (!multi && (live.state === "reading" || live.state === "generating"))
-    rows.push({ t: Date.now() / 1000 - (live.elapsed_s || 0), id: "Running", path: "", out: live.generated, tps: live.tok_s, dur: live.elapsed_s, live: true });
-  reqs.forEach(r => rows.push({ t: r.time, id: r.id, slot: r.slot, path: r.path, out: r.output_tokens, tps: r.decode_tok_s, dur: r.duration_s, finish: r.finish }));
+    rows.push({ t: Date.now() / 1000 - (live.elapsed_s || 0), id: "Running", path: "", out: live.generated, tps: live.tok_s, dur: live.elapsed_s, live: true, prompt: live.prompt_tokens, reused: null });
+  reqs.forEach(r => rows.push({ t: r.time, id: r.id, slot: r.slot, path: r.path, out: r.output_tokens, tps: r.decode_tok_s, dur: r.duration_s, finish: r.finish, prompt: r.prompt_tokens, reused: r.reused }));
   if (!rows.length) return `<div class="qnone">No requests yet</div>`;
-  return `<table><thead><tr><th>Time</th><th>ID</th>${multi ? "<th>Slot</th>" : ""}<th>Endpoint</th><th class="r">Output</th><th class="r">Rate</th><th class="r">Duration</th></tr></thead><tbody>`
+  return `<table><thead><tr><th>Time</th><th>ID</th>${multi ? "<th>Slot</th>" : ""}<th>Endpoint</th><th class="r" title="${esc(CTX_TIP)}">Prompt</th><th class="r" title="${esc(CTX_TIP)}">Reused</th><th class="r">Output</th><th class="r">Rate</th><th class="r">Duration</th></tr></thead><tbody>`
     + rows.map(r => {
       // a request that did not simply stop is marked on its id, with the reason
       const odd = r.finish && r.finish !== "stop" ? (r.finish === "error" ? "err" : "warn") : "";
       return `<tr${r.live ? ` class="live"` : ""}><td>${clock(r.t * 1000)}</td><td class="${odd}">${esc(r.id)}${odd ? ` · ${esc(r.finish)}` : ""}</td>`
         + (multi ? `<td class="dim">${num(r.slot) ? `s${r.slot + 1}` : "-"}</td>` : "")
-        + `<td>${r.live ? "-" : esc(ep(r.path))}</td><td class="r">${num(r.out) ? fmt(r.out) : "-"}</td><td class="r">${num(r.tps) ? r.tps.toFixed(1) : "-"}</td>`
+        + `<td>${r.live ? "-" : esc(ep(r.path))}</td>${ctxCols(r)}<td class="r">${num(r.out) ? fmt(r.out) : "-"}</td><td class="r">${num(r.tps) ? r.tps.toFixed(1) : "-"}</td>`
         + `<td class="r">${num(r.dur) ? `${r.dur.toFixed(1)} s` : "-"}</td></tr>`;
     }).join("") + `</tbody></table>`;
 }

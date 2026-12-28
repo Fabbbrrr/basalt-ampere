@@ -193,67 +193,12 @@ Flow Request::restore() {
         runtime_.conversations->note_hit(parked.index);
         incoming.emplace(runtime_.conversations->take(parked.index));
     }
-    // RAM below the guard's floor (another program's peak): shed (after the conversation this request
-    // continues is taken out of the cache), then let it come back before the request starts; a STOP ends the
-    // wait, and the request then ends as cancelled.  A request that only continues the live conversation by a
-    // few tokens (the server's wrap-up after a thinking budget) is part of a reply already streaming: no wait.
-    // RAM that stayed low through a whole wait sits there (the machine's steady state): the requests after it start
-    // at once, until the guard reads RAM back above its floor.
+    // RAM below the guard's floor: shed (after the conversation this request continues is taken out of the
+    // cache) and start the request at once. This fork never waits for RAM and never stops a request over it:
+    // the upstream admission wait (up to 30 s, then starting anyway) is removed here.
     const basalt::platform::RamLevel ram_at_start = basalt::platform::ram_guard_level();
     if (ram_at_start == basalt::platform::RamLevel::Ok) runtime_.ram_low_steady = false;
-    if (!runtime_.batch_on() && ram_at_start != basalt::platform::RamLevel::Ok) {
-        runtime_.shed_if_low();
-        if (runtime_.ram_low_steady) {
-            uint64_t avail = 0, floor = 0;
-            (void) basalt::platform::ram_guard_level(&avail, &floor);
-            basalt::log::info("basalt serve", "RAM low (%llu MiB free < %llu MiB guard), as through the last wait: "
-                              "the request starts without waiting", (unsigned long long) (avail >> 20),
-                              (unsigned long long) (floor >> 20));
-        } else if (!basalt::platform::ram_continues_live(from_live && !incoming && !from_disk && slot_source < 0,
-                                                          n - resume)) {
-            uint64_t avail = 0, floor = 0;
-            (void) basalt::platform::ram_guard_level(&avail, &floor);
-            basalt::log::info("basalt serve", "RAM low (%llu MiB free < %llu MiB guard): the request waits up "
-                              "to %llu s", (unsigned long long) (avail >> 20), (unsigned long long) (floor >> 20),
-                              (unsigned long long) (basalt::platform::kRamAdmitWaitMs / 1000));
-            basalt::core::progress_at("RAM wait");
-            const auto w0 = Clock::now();
-            auto waited = [&] {
-                return (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - w0).count();
-            };
-            while (!runtime_.stop_req.load() && !runtime_.stdin_lost.load() &&
-                   basalt::platform::ram_admit_waits(basalt::platform::ram_guard_level(), waited())) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                basalt::core::progress_beat();
-            }
-            // a STOP during the wait ends the request here, before anything moves for it: the conversation it
-            // would continue goes back to the cache, the live one stays as it is (a batch slot's request ends
-            // in its prompt read, which hands the slot back)
-            if ((runtime_.stop_req.load() || runtime_.stdin_lost.load()) && !in_slot && runtime_.admit_slot < 0) {
-                if (incoming && incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
-                else if (incoming) (void) runtime_.conversations->put(std::move(*incoming));
-                basalt::log::info("basalt serve", "RAM wait: the request was stopped after %.1f s",
-                                  waited() / 1000.0);
-                basalt::log::info("basalt serve", "prompt %lld tokens = 0 reused + 0 of %lld read in 0 ms "
-                                  "(0.0 tok/s), 0 generated in 0 ms (0.0 tok/s), drafts accepted 0 of 0, %zu "
-                                  "checkpoints (cancelled)", (long long) n, (long long) n, runtime_.checks.size());
-                std::printf("DONE 0 %lld 0.0 0.0 cancel 0 0 0 0 0 0 0 0.0 0 0 0\n", (long long) n);
-                std::fflush(stdout);
-                return Flow::next;
-            }
-            const basalt::platform::RamLevel level = basalt::platform::ram_guard_level(&avail, &floor);
-            if (level == basalt::platform::RamLevel::Ok)
-                basalt::log::info("basalt serve", "RAM back after %.1f s (%llu MiB free): the request starts",
-                                  waited() / 1000.0, (unsigned long long) (avail >> 20));
-            else if (!runtime_.stop_req.load() && !runtime_.stdin_lost.load()) {
-                runtime_.ram_low_steady = true;
-                basalt::log::warn("basalt serve", "RAM still low after %.1f s (%llu MiB free < %llu MiB guard): "
-                                  "the request starts, and the next ones start without waiting while it stays low",
-                                  waited() / 1000.0, (unsigned long long) (avail >> 20), (unsigned long long) (floor >> 20));
-            }
-            basalt::core::progress_at("request");
-        }
-    }
+    if (!runtime_.batch_on() && ram_at_start != basalt::platform::RamLevel::Ok) runtime_.shed_if_low();
     if (from_disk) {
         uint64_t need = runtime_.disk.load_bytes(on_disk);
         // the image is held only until its cells are on the card: the RAM guard's floor, as for a park to disk. The same

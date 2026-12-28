@@ -210,10 +210,9 @@ int Runtime::next_line_within(std::string& out, int ms) {
 }
 
 bool Runtime::halted() {
-    if (stop_req.load() || stdin_lost.load()) return true;
-    if (basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Critical) return false;
-    ram_stop.store(true);
-    return true;
+    // an explicit STOP or a lost input pipe ends a request; low host RAM never does (ampere-mainline:
+    // the upstream check stopped a running request at RamLevel::Critical and set ram_stop)
+    return stop_req.load() || stdin_lost.load();
 }
 
 bool Runtime::try_next_line(std::string& out) {
@@ -440,8 +439,7 @@ int Runtime::init_protocol() {
         in_cv.notify_one();
     });
 
-    // a request also stops when the RAM guard judges the RAM critical; `ram_stop` keeps that it did, so the request
-    // ends on an error instead of a cancel
+    // `ram_stop` is kept for the finish path; in this fork it is never set, so low RAM never stops a request
     ram_stop.store(false);
 
     after_input_start();
