@@ -440,6 +440,24 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(freed.read_text().split(), ["PFREE"])
         self.assertEqual([x.split()[0] for x in self.log.read_text().splitlines()], ["GEN"])
 
+    def test_cancel_while_taking_control_skips_admission(self):
+        self.start(2, continuous=True)
+        e, cancel = self.engine, threading.Event()
+        lock = e.ctl
+
+        def acquire(timeout):
+            cancel.set()  # The client leaves just as the control lines become available.
+            return lock.acquire(timeout=timeout)
+
+        with mock.patch.object(e, "ctl", wraps=lock) as ctl:
+            ctl.acquire.side_effect = acquire
+            list(e.generate_batched([1, 2, 3], 8, {}, cancel))
+
+        self.assertEqual(self.log.read_text(), "")
+        self.assertEqual((e.waiting, e.admitting, e.ctl_epoch), (0, 0, 0))
+        self.assertFalse(e.ctl.locked())
+        self.assertEqual(self.chat("next")["choices"][0]["message"]["content"], "ok, done.")
+
     def test_a_prompt_over_the_context_is_refused_before_the_stream_starts(self):
         self.start(2, ready=1024)
         for stream in (False, True):

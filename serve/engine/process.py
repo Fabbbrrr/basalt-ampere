@@ -1448,6 +1448,9 @@ class ProcessEngine:
                 with self.slot_cv:
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
                 if turn and self.ctl.acquire(timeout=0.5):
+                    if cancel.is_set():
+                        self.ctl.release()
+                        return False
                     # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
                     with self.slot_cv:
                         shorter = any(e is not entry and e[0] * 2 <= plen for e in self.wait_lens)
@@ -1472,7 +1475,7 @@ class ProcessEngine:
                 if acquired:
                     self.admitting = getattr(self, "admitting", 0) + 1
                     self.ctl_epoch += 1
-                    self.slot_cv.notify_all()
+                self.slot_cv.notify_all()  # A cancelled waiter can also unblock a paused read.
         return True
 
     def _release_control(self):
